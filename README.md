@@ -1,63 +1,42 @@
 # FSG Mod Assistant
 
-[![License: ISC](https://img.shields.io/github/license/FSGModding/FSG_Mod_Assistant?color=%231182c3)](https://opensource.org/licenses/ISC) ![GitHub top language](https://img.shields.io/github/languages/top/FSGModding/FSG_Mod_Assistant) [![GitHub release (latest by date)](https://img.shields.io/github/v/release/FSGModding/FSG_Mod_Assistant)](https://github.com/FSGModding/FSG_Mod_Assistant/releases/latest) ![GitHub Release Date](https://img.shields.io/github/release-date/FSGModding/FSG_Mod_Assistant?color=%20fedcba) [![Crowdin](https://badges.crowdin.net/fsg-mod-assistant/localized.svg)](https://crowdin.com/project/fsg-mod-assistant) [![Node.js CI](https://img.shields.io/github/actions/workflow/status/FSGModding/FSG_Mod_Assistant/test.yml?logo=github&label=tests)](https://github.com/FSGModding/FSG_Mod_Assistant/actions/workflows/test.yml) [![GitHub issues](https://img.shields.io/github/issues/FSGModding/FSG_Mod_Assistant)](https://github.com/FSGModding/FSG_Mod_Assistant/issues)
+[![License: ISC](https://img.shields.io/github/license/Blacknight78/FSG_Mod_Assistant?color=%231182c3)](https://opensource.org/licenses/ISC) [![Latest release](https://img.shields.io/github/v/release/Blacknight78/FSG_Mod_Assistant)](https://github.com/Blacknight78/FSG_Mod_Assistant/releases/latest) [![Release date](https://img.shields.io/github/release-date/Blacknight78/FSG_Mod_Assistant)](https://github.com/Blacknight78/FSG_Mod_Assistant/releases) [![Tests](https://img.shields.io/github/actions/workflow/status/Blacknight78/FSG_Mod_Assistant/test.yml?logo=github&label=tests)](https://github.com/Blacknight78/FSG_Mod_Assistant/actions/workflows/test.yml) [![Issues](https://img.shields.io/github/issues/Blacknight78/FSG_Mod_Assistant)](https://github.com/Blacknight78/FSG_Mod_Assistant/issues)
 
-___This is a mod folder switcher with extra tools___
+FSG Mod Assistant helps Farming Simulator players organize, inspect, back up, and update their mod collections.
 
-- Check mods to ensure that they (probably) work in game
-- Check a collection against a save game to see what is used and what is not
-- Resolve version differences of mods between collections
+## Features
 
-__NOTE:__ This will only run under Windows 10 or 11 - If you are still using Windows 7/8/8.1, you really should fix that, but in the meantime, you can run the last version that was supported, [v2.1.4](https://github.com/FSGModding/FSG_Mod_Assistant/releases/tag/v2.1.4)
+- Manage mod collections and scan them into a searchable Vault.
+- Compare collection and Vault versions and review ModHub updates.
+- Back up and reimport mods, including mods without a ModHub or GitHub source.
+- Browse ModHub listings and download mods that are not already in the Vault.
+- Review collection keybinds, identify shared assignments, and edit supported keyboard bindings.
+- Inspect base-game content and mod metadata.
 
-[Full Documentation Site](https://fsgmodding.github.io/FSG_Mod_Assistant/)
+## Download and install
 
-## What this does
+Download the Windows installer from [GitHub Releases](https://github.com/Blacknight78/FSG_Mod_Assistant/releases/latest). The installer can update an existing installation. Windows may display a SmartScreen prompt if the installer is not code-signed.
 
-At it's core functionality, this is a file manager, and it has the ability to edit FS22's `gameSettings.xml` file to set one of your mod collections as the mod location the game reads.
+## Requirements
 
-## At A Glance
+- Windows 10 or 11, 64-bit.
+- Farming Simulator and its mod folders for collection and game-specific features.
+- Internet access for ModHub catalogue scans, downloads, and update checks.
 
-![main window](docs/img340/main-screen.png)
+## Reporting a problem
 
-## What is a Broken Mod?
+Open an [issue](https://github.com/Blacknight78/FSG_Mod_Assistant/issues) and include the app version, what you expected, what happened, and relevant details from the in-app debug log. Do not attach private account information or game saves unless they are needed and you have removed personal data.
 
-- If a mod file is named incorrectly and won't load in the game.
-  - Suggest it might be a copy if the name looks like a copy
-  - Suggest you extract it if it looks like a collection of mods
+## Development
 
-- If a mod is not properly zipped.
-  - Suggest that you zip it up
-  - Suggest you move the contents of the folder if it looks like a mod pack
-  - Suggest you remove the folder if it looks like garbage
+The project uses Node.js and the Yarn version pinned in `.yarnrc.yml`.
 
-- If a mod is not intended for FS22 (e.g. FS19 & FS17 mods)
-  - Warn that you can't use it with this version
+```powershell
+node .yarn/releases/yarn-berry.cjs install
+node .yarn/releases/yarn-berry.cjs test
+node .yarn/releases/yarn-berry.cjs dist --win nsis --x64 --publish never
+```
 
-- If a file exists that is not a mod at all
-  - Suggest you remove the file
+## Origins and license
 
-## Usage
-
-Download the installer for your platform from the [Releases](https://github.com//FSGModding/FSG_Mod_Assistant/releases) page - the program will install with 1-click, and auto-run when it's ready.
-
-### Download options
-
-Builds are available for the following:
-
-[Latest Release](https://github.com/FSGModding/FSG_Mod_Assistant/releases/latest)
-
-- __win x64 Installer__ : with auto updating
-- __win x64 Portable__ : no need to install, but no auto updating
-
-### Install Video
-
-[![Install Video](https://img.youtube.com/vi/elzFhp2EBEs/0.jpg)](https://youtu.be/elzFhp2EBEs)
-
-### Updating
-
-Either download the new version and install over top, or, the program will self-update itself every time you start it (downloads silently, installs on demand or at exit)
-
-## Translations and Localizations
-
-Some effort has been made to produce a version of Mod Assistant in your preferred language, but as the creators only speak english, we need help on this.  We accept we have an active [CrowdIn](https://crowdin.com/project/fsg-mod-assistant) project
+This project is based on the FSG Mod Assistant project by FSG Modding. The source retains its original ISC license and attribution; this repository publishes releases maintained by [Blacknight78](https://github.com/Blacknight78).

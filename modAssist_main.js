@@ -9,7 +9,11 @@
 const superDebugCache = false
 const appStartupStartedAt = performance.now()
 
-const { app, BrowserWindow, ipcMain, shell, dialog, Menu, Tray, clipboard, net } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, dialog, Menu, Tray, clipboard, net, session } = require('electron')
+
+ipcMain.on('task:completedSound', (_, result) => {
+	if ( require('./lib/taskCompletion').taskSucceeded(result) ) { shell.beep() }
+})
 
 const isPortable = Object.hasOwn(process.env, 'PORTABLE_EXECUTABLE_DIR')
 const gotTheLock = app.requestSingleInstanceLock()
@@ -19,18 +23,214 @@ if ( !gotTheLock ) { app.quit() }
 const { serveIPC }     = require('./lib/modUtilLib.js')
 const { funcLib }      = require('./lib/modAssist_func_lib.js')
 const { EventEmitter } = require('node:events')
+const { AsyncLocalStorage } = require('node:async_hooks')
+const { Transform } = require('node:stream')
+const { pipeline } = require('node:stream/promises')
+const StreamZip = require('node-stream-zip')
+const { XMLParser } = require('fast-xml-parser')
+const remoteCheckDiagnostics = new AsyncLocalStorage()
+const modUpdateDiagnostics = new AsyncLocalStorage()
+const vaultMutationContext = new AsyncLocalStorage()
+let activeVaultMutations = 0
+let exclusiveVaultImport = false
+let closeAppAnyway = false
+let appConfirmRequestID = 0
+const appConfirmRequests = new Map()
+const vaultWindowBusy = new Set()
+const vaultModHubRefreshCancellations = new Set()
+let rendererBusyUntil = 0
+
+function markMainRendererActivity(reason = 'unknown') {
+	const oldBusyUntil = rendererBusyUntil
+	rendererBusyUntil = Math.max(rendererBusyUntil, performance.now() + 8000)
+	if ( oldBusyUntil < performance.now() ) {
+		serveIPC.log?.info?.('performance', `Renderer activity detected; deferring idle work reason=${reason}`)
+	}
+}
+
+function mainRendererIdleDelay() {
+	return Math.max(0, rendererBusyUntil - performance.now())
+}
+
+async function withVaultMutation(operation, exclusive = false) {
+	if ( vaultMutationContext.getStore() ) { return operation() }
+	if ( exclusiveVaultImport || (exclusive && activeVaultMutations > 0) ) {
+		throw new Error('Another Vault operation is running. Wait for it to finish and retry.')
+	}
+	activeVaultMutations++
+	if ( exclusive ) { exclusiveVaultImport = true }
+	try { return await vaultMutationContext.run(true, operation) } finally {
+		activeVaultMutations--
+		// Only the exclusive owner can reach this release; other callers are rejected above.
+		// eslint-disable-next-line require-atomic-updates
+		if ( exclusive ) { exclusiveVaultImport = false }
+	}
+}
+
+function activeCloseBlockers() {
+	const blockers = []
+	if ( activeVaultMutations > 0 ) {
+		const operationText = activeVaultMutations === 1 ? 'Vault file operation' : `${activeVaultMutations.toString()} Vault file operations`
+		blockers.push(operationText)
+	}
+	if ( vaultWindowBusy.size !== 0 ) {
+		const operationText = vaultWindowBusy.size === 1 ? 'Vault window task' : `${vaultWindowBusy.size.toString()} Vault window tasks`
+		blockers.push(operationText)
+	}
+	if ( serveIPC.isProcessing ) { blockers.push('Mod folder scan') }
+	if ( serveIPC.isDownloading ) { blockers.push('Download or file copy') }
+	if ( serveIPC.isZipExporting ) { blockers.push('ZIP export') }
+	return blockers
+}
+
+function showCloseBlockedWarning(blockers) {
+	if ( !serveIPC.windowLib.isValid('main') ) { return }
+	const mainWindow = serveIPC.windowLib.win.main
+	if ( mainWindow.isMinimized() || !mainWindow.isVisible() ) { mainWindow.show() }
+	mainWindow.focus()
+	mainWindow.webContents.send('app:closeBlocked', { blockers })
+	serveIPC.log.info('app-close', `Close blocked while background tasks are running: ${blockers.join(', ')}`)
+}
+
+function namedWindowFromWebContents(webContents) {
+	for ( const [name, targetWindow] of Object.entries(serveIPC.windowLib.win) ) {
+		if ( targetWindow?.webContents === webContents ) { return name }
+	}
+	return null
+}
+
+function showBackgroundCloseBlockedWarning(targetWindow, winName, channel, blockers) {
+	if ( targetWindow.isMinimized() || !targetWindow.isVisible() ) { targetWindow.show() }
+	targetWindow.focus()
+	targetWindow.webContents.send(channel, { blockers })
+	serveIPC.log.info('app-close', `${winName} close blocked while background tasks are running: ${blockers.join(', ')}`)
+}
+
+function guardMainWindowClose(event) {
+	if ( closeAppAnyway ) { return }
+	const blockers = activeCloseBlockers()
+	if ( blockers.length === 0 ) { return }
+	event.preventDefault()
+	showCloseBlockedWarning(blockers)
+}
+
+function attachBackgroundCloseGuard(winName, channel) {
+	if ( !serveIPC.windowLib.isValid(winName) ) { return }
+	const targetWindow = serveIPC.windowLib.win[winName]
+	if ( targetWindow.__backgroundCloseGuardAttached === true ) { return }
+	targetWindow.__backgroundCloseGuardAttached = true
+	const targetWebContentsID = targetWindow.webContents.id
+	targetWindow.on('closed', () => {
+		if ( winName === 'vault' ) { vaultWindowBusy.delete(targetWebContentsID) }
+	})
+	targetWindow.on('close', (event) => {
+		const blockers = activeCloseBlockers()
+		if ( blockers.length === 0 ) { return }
+		event.preventDefault()
+		showBackgroundCloseBlockedWarning(targetWindow, winName, channel, blockers)
+	})
+}
+
+function requestAppConfirm(options = {}) {
+	if ( !serveIPC.windowLib.isValid('main') ) { return Promise.resolve(false) }
+	const mainWindow = serveIPC.windowLib.win.main
+	if ( mainWindow.isMinimized() || !mainWindow.isVisible() ) { mainWindow.show() }
+	mainWindow.focus()
+	appConfirmRequestID++
+	const requestID = appConfirmRequestID.toString()
+	const payload = {
+		cancelText : options.cancelText ?? 'Cancel',
+		id         : requestID,
+		hideCancel : options.hideCancel === true,
+		message    : options.message ?? '',
+		okClass    : options.okClass ?? 'btn-primary',
+		okText     : options.okText ?? 'OK',
+		subtitle   : options.subtitle ?? 'FSG Mod Assistant',
+		title      : options.title ?? 'Confirm action',
+	}
+	return new Promise((resolve) => {
+		appConfirmRequests.set(requestID, resolve)
+		mainWindow.webContents.send('app:confirmRequest', payload)
+	})
+}
+
+async function measureModUpdate(stream, download, operation) {
+	const startedAt = performance.now()
+	const stats = {}
+	let ok = false
+	try {
+		const result = await modUpdateDiagnostics.run(stats, operation)
+		ok = true
+		return result
+	} finally {
+		const fields = Object.entries(stats).filter(([, value]) => Number.isFinite(value)).map(([key, value]) => `${key}=${value.toFixed(1)}`).join(' ')
+		serveIPC.log.info('performance', `Mod update execution stream=${stream} mod=${JSON.stringify(download?.modName ?? '')} ok=${ok} totalMS=${(performance.now() - startedAt).toFixed(1)} ${fields}`)
+	}
+}
+
+async function measureModUpdatePhase(phase, operation) {
+	const startedAt = performance.now()
+	try { return await operation() } finally {
+		addPerformanceStat(modUpdateDiagnostics.getStore(), phase, performance.now() - startedAt)
+	}
+}
 const crypto           = require('node:crypto')
+const http             = require('node:http')
 const path             = require('node:path')
 const fs               = require('node:fs')
 const fsPromise        = require('node:fs/promises')
 const zlib             = require('node:zlib')
 const Store            = require('electron-store')
+const {
+	GOOGLE_DEVICE_CODE_URL,
+	GOOGLE_TOKEN_URL,
+	buildAuthCodeTokenBody,
+	buildDriveAuthURL,
+	buildDeviceCodeBody,
+	buildDeviceTokenBody,
+	buildRefreshTokenBody,
+	createPKCEChallenge,
+	createPKCEVerifier,
+	driveCreateURL,
+	driveAnyoneReaderPermission,
+	driveDownloadURL,
+	driveFilesURL,
+	driveFolderMetadata,
+	driveManifestMetadata,
+	driveMultipartBody,
+	drivePermissionURL,
+	driveUploadURL,
+} = require('./lib/driveManifestClient.js')
+const {
+	createDriveCollectionLink,
+	parseDriveCollectionLink,
+} = require('./lib/driveManifestLink.js')
+
+function loadBuildInfo() {
+	try {
+		const buildInfo = JSON.parse(fs.readFileSync(path.join(__dirname, 'build-info.json')))
+		if ( typeof buildInfo?.label === 'string' && buildInfo.label !== '' ) { return buildInfo }
+	} catch {
+		// Development runs may not have a generated build-info file yet.
+	}
+	return {
+		branch  : 'development',
+		builtAt : 'development',
+		commit  : 'development',
+		dirty   : true,
+		label   : `${app.getVersion()}+development`,
+		version : app.getVersion(),
+	}
+}
+
+const appBuildInfo = loadBuildInfo()
 
 serveIPC.log = new (require('./lib/modUtilLib')).ma_logger('modAssist', app, 'assist.log', gotTheLock)
 funcLib.general.doBootLog()
+serveIPC.log.info('performance', `App build ${appBuildInfo.label} version=${appBuildInfo.version} commit=${appBuildInfo.commit} branch=${appBuildInfo.branch} dirty=${appBuildInfo.dirty === true}`)
 
 serveIPC.l10n           = new (require('./lib/modUtilLib')).translator(null, !app.isPackaged)
-serveIPC.l10n.mcVersion = app.getVersion()
+serveIPC.l10n.mcVersion = appBuildInfo.label
 serveIPC.icon.tray      = funcLib.general.getPackPathRender('img', 'icon.ico')
 
 const __ = (x) => serveIPC.l10n.syncStringLookup(x)
@@ -102,10 +302,100 @@ function sendMainLoading(channel, ...args) {
 	serveIPC.windowLib.sendToValidWindow('main', `loading:${channel}`, ...args)
 }
 
+function collectionModDeleteTargets(collectionKey) {
+	const collectionFolder = serveIPC.modCollect.mapCollectionToFolder(collectionKey)
+	const collection = serveIPC.modCollect.allModList?.[collectionKey]
+	if ( typeof collectionFolder !== 'string' || collectionFolder === '' || typeof collection?.mods !== 'object' ) { return [] }
+	const seenPaths = new Set()
+	const targets = []
+	for ( const modRecord of Object.values(collection.mods) ) {
+		const fullPath = modRecord?.fileDetail?.fullPath
+		if ( typeof fullPath !== 'string' || fullPath === '' ) { continue }
+		if ( !isPathInsideFolder(fullPath, collectionFolder) ) { continue }
+		const resolvedPath = path.resolve(fullPath)
+		const pathKey = process.platform === 'win32' ? resolvedPath.toLocaleLowerCase() : resolvedPath
+		if ( seenPaths.has(pathKey) || !fs.existsSync(resolvedPath) ) { continue }
+		seenPaths.add(pathKey)
+		targets.push({
+			isFolder : modRecord?.fileDetail?.isFolder === true,
+			modName  : modRecord?.fileDetail?.shortName ?? path.basename(resolvedPath, path.extname(resolvedPath)),
+			path     : resolvedPath,
+		})
+	}
+	return targets
+}
+
+async function deleteAllCollectionMods(collectionKey) {
+	const collectionName = serveIPC.modCollect.mapCollectionToName(collectionKey) ?? collectionKey
+	const targets = collectionModDeleteTargets(collectionKey)
+	if ( targets.length === 0 ) {
+		serveIPC.windowLib.doDialogBox('main', {
+			message : `${collectionName} does not have any detected mod files to delete.`,
+			type    : 'info',
+		})
+		return
+	}
+
+	const folderCount = targets.filter((target) => target.isFolder).length
+	const fileCount = targets.length - folderCount
+	const sampleNames = targets.slice(0, 5).map((target) => `- ${target.modName}`).join('\n')
+	const extraText = targets.length > 5 ? `\n- and ${targets.length - 5} more` : ''
+	const confirmed = await requestAppConfirm({
+		cancelText : 'Cancel',
+		message    : [
+			`Delete all mods from ${collectionName}?`,
+			'',
+			`This will move ${targets.length} detected mod item${targets.length === 1 ? '' : 's'} from "${collectionName}" to the Windows Recycle Bin.`,
+			'',
+			`Files: ${fileCount}`,
+			`Folders: ${folderCount}`,
+			'',
+			'This does not delete Vault copies or backups.',
+			'',
+			'First items:',
+			sampleNames,
+			extraText,
+		].join('\n'),
+		okClass    : 'btn-danger',
+		okText     : 'Delete all mods',
+		subtitle   : 'This does not delete Vault copies or backups.',
+		title      : 'Delete collection mods',
+	})
+	if ( !confirmed ) { return }
+
+	let deleted = 0
+	const failures = []
+	sendMainLoading('titles', 'Deleting Mods', `Deleting mods from ${escapeBasicHTML(collectionName)}`, '')
+	sendMainLoading('total', targets.length)
+	await targets.reduce(async (previous, target, index) => {
+		await previous
+		try {
+			await shell.trashItem(target.path)
+			deleted++
+		} catch (err) {
+			failures.push(`${target.modName}: ${err.message}`)
+		}
+		sendMainLoading('current', index + 1)
+	}, Promise.resolve())
+	funcLib.general.toggleFolderDirty()
+	await processModFoldersAndWait()
+	sendMainLoading('hide')
+
+	const failureText = failures.length === 0 ? '' : `\n\nFailed to delete ${failures.length} item${failures.length === 1 ? '' : 's'}:\n${failures.slice(0, 8).join('\n')}${failures.length > 8 ? `\n...and ${failures.length - 8} more` : ''}`
+	await requestAppConfirm({
+		hideCancel : true,
+		message : `Deleted ${deleted} mod item${deleted === 1 ? '' : 's'} from ${collectionName}.${failureText}`,
+		okClass : failures.length === 0 ? 'btn-primary' : 'btn-warning',
+		okText  : 'OK',
+		subtitle : failures.length === 0 ? 'Collection cleanup completed.' : 'Collection cleanup completed with warnings.',
+		title   : failures.length === 0 ? 'Collection mods deleted' : 'Collection delete warning',
+	})
+}
+
 funcLib.wizard.initMain()
 
 // const { modFileCollection, modPackChecker, saveFileChecker, savegameTrack, csvFileChecker } = require('./lib/modCheckLib.js')
-const { modFileCollection, csvFileChecker, savegameTrack } = require('./lib/modCheckLib.js')
+const { modFileCollection, csvFileChecker, savegameTrack, inputBinds } = require('./lib/modCheckLib.js')
 const { parseModFirstPass, parseModLastPass, parseSaveGame } = require('fs_mod_parser_neon')
 
 const settingDefault = new (require('./lib/modAssist_window_lib.js')).defaultSettings()
@@ -118,7 +408,9 @@ serveIPC.storeCache       = new (require('./lib/modUtilLib.js')).modCacheManager
 serveIPC.storeSites       = new Store({name : 'mod_source_site', migrations : settingDefault.migrateSite, clearInvalidConfig : true})
 serveIPC.storeNote        = new Store({name : 'col_notes', clearInvalidConfig : true})
 serveIPC.storeHistory     = new Store({name : 'collection_history', clearInvalidConfig : true})
+serveIPC.storeModHubDownloads = new Store({name : 'modhub_download_reports', clearInvalidConfig : true})
 serveIPC.storeLibrary     = new Store({name : 'mod_library', clearInvalidConfig : true})
+serveIPC.storeDrive       = new Store({name : 'google_drive', clearInvalidConfig : true})
 
 serveIPC.windowLib.loadSettings()
 logPerformanceDuration('Store and settings load', storeLoadStartedAt)
@@ -131,6 +423,7 @@ serveIPC.modCollect = new modFileCollection( app.getPath('home'), modQueueRunner
 
 // MARK: sidebar buttons
 ipcMain.on('files:openModHubID', (_, hubID) => { shell.openExternal(funcLib.general.doModHub(hubID)) })
+ipcMain.on('main:userActivity', (_, reason = 'unknown') => { markMainRendererActivity(reason) })
 ipcMain.on('files:openModHub',   (_, modID) => {
 	const thisMod   = serveIPC.modCollect.modColUUIDToRecord(modID)
 
@@ -149,16 +442,20 @@ ipcMain.on('files:openExplore',  (_, modID)    => {
 	const thisMod = serveIPC.modCollect.modColUUIDToFolderAndRecord(modID)
 
 	if ( thisMod.mod !== null ) {
-		shell.showItemInFolder(path.join(thisMod.folder, path.basename(thisMod.mod.fileDetail.fullPath)))
+		const recordPath = path.resolve(thisMod.mod.fileDetail.fullPath)
+		const targetPath = isPathInsideFolder(recordPath, path.resolve(thisMod.folder)) ?
+			recordPath :
+			path.join(thisMod.folder, path.basename(thisMod.mod.fileDetail.fullPath))
+		shell.showItemInFolder(targetPath)
 	}
 })
 
 // MARK: file manage
 ipcMain.handle('files:list',      (_, mode, mods) => getCopyMoveDelete(mode, mods))
 ipcMain.handle('files:list:favs', ()              => getCopyMoveDelete('copyFavs', ...serveIPC.modCollect.getFavoriteCollectionFiles()))
-ipcMain.handle('files:disableSelected', async (_, payload) => disableSelectedCollectionMods(payload))
+ipcMain.handle('files:disableSelected', async (event, payload) => disableSelectedCollectionMods(payload, fileBatchProgress(event)))
 ipcMain.handle('files:disabledList', async (_, payload) => listDisabledCollectionMods(payload))
-ipcMain.handle('files:restoreDisabled', async (_, payload) => restoreDisabledCollectionMods(payload))
+ipcMain.handle('files:restoreDisabled', async (event, payload) => restoreDisabledCollectionMods(payload, fileBatchProgress(event)))
 ipcMain.handle('files:drop', async (_, files) => {
 	if ( files.length === 1 && files[0].endsWith('.csv') ) {
 		new csvFileChecker(files[0]).getInfo().then((results) => {
@@ -190,8 +487,14 @@ ipcMain.handle('files:drop', async (_, files) => {
 	return getCopyMoveDelete('import', null, null, files, false)
 })
 
-function sendCopyMoveDelete(operation, modIDS) {
-	serveIPC.windowLib.sendToValidWindow('main', 'files:operation', operation, getCopyMoveDelete(operation, modIDS))
+function sendCopyMoveDelete(event, operation, modIDS) {
+	const payload = getCopyMoveDelete(operation, modIDS)
+	if ( payload === null ) { return }
+	if ( event?.sender !== undefined && !event.sender.isDestroyed() ) {
+		event.sender.send('files:operation', operation, payload)
+		return
+	}
+	serveIPC.windowLib.sendToValidWindow('main', 'files:operation', operation, payload)
 }
 
 function getCopyMoveDelete(operation, modIDS, multiSource = null, fileList = null, zipImport = false) {
@@ -353,7 +656,7 @@ ipcMain.handle('i18n:get', async (_, key, version = 25) => {
 		case 'app_name':
 			return serveIPC.l10n.getTextOverride(key, version, { prefix : '<i class="fsico-ma-large"></i>' })
 		case 'app_version' :
-			return serveIPC.l10n.getTextOverride(key, version, { newText : app.getVersion().toString() })
+			return serveIPC.l10n.getTextOverride(key, version, { newText : appBuildInfo.label })
 		case 'game_icon' :
 			return serveIPC.l10n.getTextOverride(key, version, { newText : `<i class="fsico-ver-${funcLib.prefs.ver()}"></i>` })
 		case 'game_icon_lg' :
@@ -612,7 +915,7 @@ ipcMain.on('context:mod', async (event, modID, modIDs) => {
 			'button_gamelog__title',
 			() => {
 				funcLib.gameSet.setGameLog(thisPath)
-				serveIPC.windowLib.createNamedWindow('gamelog')
+				serveIPC.windowLib.createNamedWindow('gamelog', { view : 'game' })
 			},
 			'log'
 		))
@@ -652,7 +955,50 @@ ipcMain.on('context:mod', async (event, modID, modIDs) => {
 			)
 		)
 	}
-	
+
+	if ( !isSave && !notMod && !isLog && thisPath.endsWith('.zip') ) {
+		template.push(
+			funcLib.menu.icon(
+				'Scan this mod into Vault',
+				async () => {
+					try {
+						sendMainLoading(
+							'titles',
+							'Scanning Vault',
+							`Scanning ${escapeBasicHTML(thisMod.fileDetail.shortName)} into the Vault`,
+							''
+						)
+						sendMainLoading('total', 1)
+						sendMainLoading('current', 0)
+						const result = await importSingleModToVault(modID)
+						sendMainLoading('current', 1)
+						serveIPC.windowLib.sendToValidWindow('vault', 'vault:refresh')
+						sendMainLoading('hide')
+						await requestAppConfirm({
+							hideCancel : true,
+							message : `Scanned ${result.modName} into the Vault.\n\nCollection: ${result.collectionName}\nVault file: ${result.fileName}`,
+							okClass : 'btn-primary',
+							okText   : 'OK',
+							title    : 'FSG Mod Assistant',
+						})
+					} catch (err) {
+						sendMainLoading('hide')
+						await requestAppConfirm({
+							hideCancel : true,
+							message : `Vault scan failed for ${thisMod.fileDetail.shortName}.\n\n${err.message}`,
+							okClass : 'btn-warning',
+							okText   : 'OK',
+							title    : 'FSG Mod Assistant',
+						})
+					} finally {
+						sendMainLoading('hide')
+					}
+				},
+				'openZip'
+			)
+		)
+	}
+
 	if ( thisMod.modHub.id !== null ) {
 		template.push(funcLib.menu.iconL10n(
 			'open_hub',
@@ -709,9 +1055,9 @@ ipcMain.on('context:mod', async (event, modID, modIDs) => {
 
 	template.push(
 		funcLib.menu.sep,
-		funcLib.menu.iconL10n('copy_to_list', () => { sendCopyMoveDelete('copy', [modID]) }, 'fileCopy'),
-		funcLib.menu.iconL10n('move_to_list', () => { sendCopyMoveDelete('move', [modID]) }, 'fileMove'),
-		funcLib.menu.iconL10n('remove_from_list', () => { sendCopyMoveDelete('delete', [modID]) }, 'fileDelete')
+		funcLib.menu.iconL10n('copy_to_list', () => { sendCopyMoveDelete(event, 'copy', [modID]) }, 'fileCopy'),
+		funcLib.menu.iconL10n('move_to_list', () => { sendCopyMoveDelete(event, 'move', [modID]) }, 'fileMove'),
+		funcLib.menu.iconL10n('remove_from_list', () => { sendCopyMoveDelete(event, 'delete', [modID]) }, 'fileDelete')
 	)
 
 	if ( modIDs.length !== 0 ) {
@@ -719,17 +1065,17 @@ ipcMain.on('context:mod', async (event, modID, modIDs) => {
 			funcLib.menu.sep,
 			funcLib.menu.iconL10n(
 				'copy_selected_to_list',
-				() => { sendCopyMoveDelete('copy', modIDs) },
+				() => { sendCopyMoveDelete(event, 'copy', modIDs) },
 				'fileCopy'
 			),
 			funcLib.menu.iconL10n(
 				'move_selected_to_list',
-				() => { sendCopyMoveDelete('move', modIDs) },
+				() => { sendCopyMoveDelete(event, 'move', modIDs) },
 				'fileMove'
 			),
 			funcLib.menu.iconL10n(
 				'remove_selected_from_list',
-				() => { sendCopyMoveDelete('delete', modIDs) },
+				() => { sendCopyMoveDelete(event, 'delete', modIDs) },
 				'fileDelete'
 			)
 		)
@@ -767,6 +1113,10 @@ ipcMain.on('context:collection', async (event, collection) => {
 				let progressTotal = null
 				let lastProgressAt = 0
 				const progressCallback = (progress) => {
+					if ( progress.stage === 'folderScan' ) {
+						sendMainLoading('titles', 'Refreshing collection folders', progress.label, '')
+						return
+					}
 					if ( progressTotal !== progress.total ) {
 						progressTotal = progress.total
 						sendMainLoading('total', progress.total)
@@ -785,24 +1135,41 @@ ipcMain.on('context:collection', async (event, collection) => {
 						''
 					)
 					const result = await importCollectionsToVault(progressCallback, collection)
+					serveIPC.windowLib.sendToValidWindow('vault', 'vault:refresh')
 					const errorText = result.errors.length === 0 ? '' : `\n\n${result.errors.length} item${result.errors.length === 1 ? '' : 's'} could not be added.`
 					const skippedText = result.skipReasons === null ? '' : `\nSkipped reasons:\nMissing path: ${result.skipReasons.missingPath}\nFolder: ${result.skipReasons.folder}\nNon-ZIP: ${result.skipReasons.nonZip}\nMissing file: ${result.skipReasons.missingFile}`
 					sendMainLoading('hide')
-					serveIPC.windowLib.doDialogBox('main', {
+					serveIPC.windowLib.sendToValidWindow('main', 'app:notice', {
+						title   : 'Vault scan complete',
 						message : `Scanned ${collectionName} into the Vault.\n\nScanned: ${result.scanned}\nUpdated Vault records: ${result.imported}\nSkipped: ${result.skipped}${skippedText}${errorText}`,
-						type    : result.errors.length === 0 ? 'info' : 'warning',
+						report  : { collection : collectionName, rows : result.report },
 					})
 				} catch (err) {
 					sendMainLoading('hide')
-					serveIPC.windowLib.doDialogBox('main', {
+					serveIPC.windowLib.sendToValidWindow('main', 'app:notice', {
+						title   : 'Vault scan failed',
 						message : `Vault scan failed for ${collectionName}.\n\n${err.message}`,
-						type    : 'warning',
 					})
 				} finally {
 					sendMainLoading('hide')
 				}
 			},
 			'openZip'
+		),
+		funcLib.menu.icon(
+			'Delete all mods in this collection',
+			async () => {
+				try {
+					await deleteAllCollectionMods(collection, BrowserWindow.fromWebContents(event.sender))
+				} catch (err) {
+					sendMainLoading('hide')
+					serveIPC.windowLib.doDialogBox('main', {
+						message : `Delete failed for ${collectionName}.\n\n${err.message}`,
+						type    : 'warning',
+					})
+				}
+			},
+			'fileDelete'
 		)
 	)
 
@@ -847,14 +1214,31 @@ ipcMain.handle('gamelog:get',     () => funcLib.gameSet.streamGameLog())
 ipcMain.handle('gamelog:getFile', () => funcLib.prefs.gameLogFile())
 ipcMain.handle('gamelog:scanCollection', async (_, payload) => scanGameLogCollectionIssues(payload))
 ipcMain.on('gamelog:folder',   () => shell.showItemInFolder(funcLib.prefs.gameLogFile()) )
-ipcMain.on('dispatch:gamelog', () => { serveIPC.windowLib.createNamedWindow('gamelog') })
+ipcMain.on('dispatch:gamelog', () => { serveIPC.windowLib.createNamedWindow('gamelog', { view : 'game' }) })
 ipcMain.on('dispatch:history', () => { serveIPC.windowLib.createNamedWindow('history') })
-ipcMain.on('dispatch:vault', () => { serveIPC.windowLib.createNamedWindow('vault') })
+ipcMain.on('dispatch:vault', () => {
+	serveIPC.windowLib.createNamedWindow('vault')
+	attachBackgroundCloseGuard('vault', 'vault:closeBlocked')
+})
 ipcMain.on('dispatch:vault_update', () => { serveIPC.windowLib.createNamedWindow('vault_update') })
+ipcMain.on('dispatch:modhub_downloader', () => {
+	serveIPC.windowLib.createNamedWindow('modhub_downloader')
+	setTimeout(() => { attachBackgroundCloseGuard('modhub_downloader', 'modhub-downloader:closeBlocked') }, 250)
+})
 ipcMain.on('dispatch:backups', () => { serveIPC.windowLib.createNamedWindow('backups') })
-ipcMain.on('dispatch:recent_changes', () => { serveIPC.windowLib.createNamedWindow('recent_changes') })
+ipcMain.on('dispatch:recent_changes', () => { serveIPC.windowLib.createNamedWindow('history', { mode : 'recent' }) })
 ipcMain.on('dispatch:manifest', () => { serveIPC.windowLib.createNamedWindow('manifest') })
-ipcMain.on('dispatch:mod_management', () => { serveIPC.windowLib.createNamedWindow('mod_management') })
+ipcMain.on('dispatch:mod_management', (event) => {
+	const sourceWindow = BrowserWindow.fromWebContents(event.sender)
+	if ( sourceWindow !== null && sourceWindow !== serveIPC.windowLib.win.main && !sourceWindow.isDestroyed() ) {
+		sourceWindow.close()
+	}
+	if ( serveIPC.windowLib.isValid('main') ) {
+		if ( serveIPC.windowLib.win.main.isMinimized() ) { serveIPC.windowLib.win.main.restore() }
+		serveIPC.windowLib.win.main.show()
+		serveIPC.windowLib.win.main.focus()
+	}
+})
 ipcMain.on('dispatch:update_candidates', () => { serveIPC.windowLib.createNamedWindow('update') })
 
 
@@ -941,6 +1325,9 @@ function performanceLogSummary() {
 			modFolderScan : latestPerformanceValue(lines, /Mod folder scan took ([\d.]+) ms/u),
 			modHubRefresh : latestPerformanceValue(lines, /ModHub refresh completed in ([\d.]+) ms/u),
 			rendererUpdate : latestPerformanceValue(lines, /Main renderer updateFromData took ([\d.]+) ms/u),
+			vaultBulkCopy : latestPerformanceValue(lines, /Vault bulk copy .* took ([\d.]+) ms/u),
+			vaultCopy : latestPerformanceValue(lines, /Vault copy to collection took ([\d.]+) ms/u),
+			vaultCopyPreview : latestPerformanceValue(lines, /Vault copy preview took ([\d.]+) ms/u),
 			vaultIndex : latestPerformanceValue(lines, /Built Vault index .* in ([\d.]+) ms/u),
 		},
 		ok     : true,
@@ -993,8 +1380,39 @@ ipcMain.handle('settings:openSetupPath', (_, targetPath) => {
 ipcMain.handle('wizard:update', () => ({
 	folders : [...serveIPC.modFolders],
 	gameManagement : setupGameManagementSummary(),
+	vault   : setupVaultSummary(),
 	wizard  : funcLib.wizard.getSettings(),
 }))
+ipcMain.handle('wizard:moveVaultFolder', async (event) => {
+	try {
+		return await moveModLibraryFolder((progress) => {
+			if ( !event.sender.isDestroyed() ) { event.sender.send('setup:vaultProgress', progress) }
+		}, null, BrowserWindow.fromWebContents(event.sender))
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
+ipcMain.handle('wizard:useDefaultVaultFolder', async (event) => {
+	try {
+		return await moveModLibraryFolder((progress) => {
+			if ( !event.sender.isDestroyed() ) { event.sender.send('setup:vaultProgress', progress) }
+		}, defaultModLibraryFolder(), BrowserWindow.fromWebContents(event.sender))
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
+function setupVaultSummary() {
+	const folder = modLibraryFolder()
+	const defaultFolder = defaultModLibraryFolder()
+	const installedFolder = installedModLibraryFolder()
+	return {
+		defaultFolder,
+		folder,
+		isDefault : sameFileSystemPath(folder, defaultFolder),
+		installedFolder,
+		usingInstalledDefault : sameFileSystemPath(folder, installedFolder) && !sameFileSystemPath(folder, defaultFolder),
+	}
+}
 function setupScanExistingPath(value) {
 	return typeof value === 'string' && value.trim() !== '' && fs.existsSync(value)
 }
@@ -1113,25 +1531,85 @@ ipcMain.handle('settings:collection:set',   (_, collectKey, key, value) => {
 	return serveIPC.modCollect.renderCollectNotes(collectKey)
 })
 
+function notifySourceURLChanged(modName, sourceURL) {
+	const payload = {
+		modName    : normalizeVaultModName(modName),
+		sourceInfo : getUpdateSourceInfo(sourceURL),
+		sourceURL  : typeof sourceURL === 'string' ? sourceURL.trim() : '',
+	}
+	serveIPC.windowLib.sendToValidWindow('vault_update', 'settings:sourceChanged', payload)
+	for ( const detailWindow of ['detail19', 'detail22', 'detail25'] ) {
+		serveIPC.windowLib.sendToValidWindow(detailWindow, 'settings:sourceChanged', payload)
+	}
+}
+
 ipcMain.handle('settings:site', (_, mod, site = false) => {
 	if ( site !== false ) {
+		const cleanSourceURL = typeof site === 'string' ? site.trim() : site
 		if ( site === '' || site === null ) {
 			serveIPC.storeSites.delete(mod)
 		} else {
-			serveIPC.storeSites.set(mod, site)
+			serveIPC.storeSites.set(mod, cleanSourceURL)
 		}
+		invalidateModLibrarySummary()
+		notifySourceURLChanged(mod, cleanSourceURL)
 		refreshClientModList()
 	}
 	return serveIPC.storeSites.get(mod, '')
 })
 
+function setSavedModSourceURL(modName, sourceURL) {
+	const cleanModName = normalizeVaultModName(modName)
+	if ( cleanModName === '' ) { throw new Error('Mod name was not recorded for this Vault entry.') }
+	const cleanSourceURL = typeof sourceURL === 'string' ? sourceURL.trim() : ''
+	if ( cleanSourceURL === '' ) {
+		serveIPC.storeSites.delete(cleanModName)
+	} else {
+		serveIPC.storeSites.set(cleanModName, cleanSourceURL)
+	}
+	invalidateModLibrarySummary()
+	notifySourceURLChanged(cleanModName, cleanSourceURL)
+	return {
+		modName    : cleanModName,
+		ok         : true,
+		sourceInfo : getUpdateSourceInfo(cleanSourceURL),
+		sourceURL  : cleanSourceURL,
+	}
+}
+
 const UPDATE_REMOTE_CACHE_MS = 1000 * 60 * 60 * 24
+const UPDATE_REMOTE_FAILURE_CACHE_MS = 1000 * 60 * 5
 const UPDATE_REMOTE_FETCH_TIMEOUT_MS = 1000 * 12
 const UPDATE_REMOTE_CACHE_STORE_KEY = 'remoteUpdateCache'
 const updateRemoteCache = new Map()
 const updateRemoteInFlight = new Map()
 let updateRemoteDiskCache = null
 let updateRemoteCacheFlushTimer = null
+let updateRemoteCacheDirty = false
+let modHubMetadataSnapshot = null
+const pendingModHubMetadata = new Map()
+
+function getModHubMetadataSnapshot() {
+	modHubMetadataSnapshot ??= serveIPC.storeLibrary.get('modHub', {})
+	return modHubMetadataSnapshot
+}
+
+function flushUpdateMetadataCache() {
+	clearTimeout(updateRemoteCacheFlushTimer)
+	updateRemoteCacheFlushTimer = null
+	const updates = Object.fromEntries([...pendingModHubMetadata].map(([id, metadata]) => [`modHub.${id}`, metadata]))
+	if ( updateRemoteCacheDirty ) { updates[UPDATE_REMOTE_CACHE_STORE_KEY] = getUpdateRemoteDiskCache() }
+	if ( Object.keys(updates).length === 0 ) { return }
+	const startedAt = performance.now()
+	try {
+		serveIPC.storeLibrary.set(updates)
+		serveIPC.log.info('performance', `Vault update check cache flush took ${(performance.now() - startedAt).toFixed(1)} ms metadataRecords=${pendingModHubMetadata.size}`)
+		pendingModHubMetadata.clear()
+		updateRemoteCacheDirty = false
+	} catch (err) {
+		serveIPC.log.warning('mod-vault', `Unable to save update metadata cache: ${err.message}`)
+	}
+}
 
 function getUpdateRemoteDiskCache() {
 	if ( updateRemoteDiskCache !== null ) { return updateRemoteDiskCache }
@@ -1140,19 +1618,27 @@ function getUpdateRemoteDiskCache() {
 	return updateRemoteDiskCache
 }
 
-function scheduleUpdateRemoteCacheFlush() {
+function scheduleUpdateRemoteCacheFlush(delay = 2000) {
 	clearTimeout(updateRemoteCacheFlushTimer)
 	updateRemoteCacheFlushTimer = setTimeout(() => {
-		updateRemoteCacheFlushTimer = null
-		serveIPC.storeLibrary.set(UPDATE_REMOTE_CACHE_STORE_KEY, getUpdateRemoteDiskCache())
-	}, 2000)
+		if ( updateRemoteInFlight.size !== 0 ) { scheduleUpdateRemoteCacheFlush(); return }
+		const idleDelay = mainRendererIdleDelay()
+		if ( idleDelay > 0 ) {
+			serveIPC.log.info('performance', `Vault update check cache flush deferred; renderer active wait=${idleDelay.toFixed(0)} ms`)
+			scheduleUpdateRemoteCacheFlush(Math.max(2500, idleDelay))
+			return
+		}
+		flushUpdateMetadataCache()
+	}, delay)
 	updateRemoteCacheFlushTimer.unref?.()
 }
 
 function setUpdateRemoteCacheRecord(key, result) {
-	const record = { expiresAt : Date.now() + UPDATE_REMOTE_CACHE_MS, result }
+	const checkedAt = Date.now()
+	const record = { checkedAt, expiresAt : checkedAt + (result?.ok === true ? UPDATE_REMOTE_CACHE_MS : UPDATE_REMOTE_FAILURE_CACHE_MS), result }
 	updateRemoteCache.set(key, record)
 	getUpdateRemoteDiskCache()[key] = record
+	updateRemoteCacheDirty = true
 	scheduleUpdateRemoteCacheFlush()
 }
 
@@ -1168,26 +1654,52 @@ function getUpdateRemoteCacheRecord(key) {
 	return undefined
 }
 
-async function fetchWithTimeout(url, options = {}) {
+async function fetchWithTimeout(url, options = {}, consume = null) {
+	const diagnostics = remoteCheckDiagnostics.getStore()
+	const startedAt = performance.now()
+	if ( diagnostics ) { diagnostics.requests++ }
 	const controller = new AbortController()
 	const timeout = setTimeout(() => { controller.abort() }, UPDATE_REMOTE_FETCH_TIMEOUT_MS)
 	timeout.unref?.()
 	try {
-		return await fetch(url, { ...options, signal : controller.signal })
+		const response = await fetch(url, { ...options, signal : controller.signal })
+		if ( diagnostics && !response.ok ) { diagnostics.httpErrors++ }
+		if ( diagnostics && [403, 429].includes(response.status) ) { diagnostics.http403or429++ }
+		return consume === null ? response : await consume(response)
 	} catch (err) {
 		if ( err.name === 'AbortError' ) {
+			if ( diagnostics ) { diagnostics.requestTimeouts++ }
 			throw new Error(`Request timed out after ${Math.round(UPDATE_REMOTE_FETCH_TIMEOUT_MS / 1000)} seconds`)
 		}
 		throw err
 	} finally {
+		if ( diagnostics ) { diagnostics.requestMS += performance.now() - startedAt }
 		clearTimeout(timeout)
 	}
 }
 
-async function cachedRemoteUpdate(key, force, lookup) {
+async function measuredRemoteUpdate(key, force, lookup) {
+	const startedAt = performance.now()
+	const diagnostics = { cache : 'fresh', requests : 0, requestMS : 0, requestTimeouts : 0, httpErrors : 0, http403or429 : 0 }
+	try {
+		const result = await remoteCheckDiagnostics.run(diagnostics, () => cachedRemoteUpdate(key, force, lookup, diagnostics))
+		return { ...result, checkDiagnostics : { ...diagnostics, durationMS : performance.now() - startedAt } }
+	} catch (err) {
+		return { ok : false, error : err.message, checkDiagnostics : { ...diagnostics, durationMS : performance.now() - startedAt } }
+	}
+}
+
+async function cachedRemoteUpdate(key, force, lookup, diagnostics = null) {
 	const cached = getUpdateRemoteCacheRecord(key)
-	if ( !force && typeof cached !== 'undefined' && cached.expiresAt > Date.now() ) { return cached.result }
-	if ( !force && updateRemoteInFlight.has(key) ) { return updateRemoteInFlight.get(key) }
+	const failureFresh = cached?.result?.ok === true || (Number.isFinite(cached?.checkedAt) && Date.now() - cached.checkedAt < UPDATE_REMOTE_FAILURE_CACHE_MS)
+	if ( !force && typeof cached !== 'undefined' && cached.expiresAt > Date.now() && failureFresh ) {
+		if ( diagnostics !== null ) { diagnostics.cache = 'hit' }
+		return cached.result
+	}
+	if ( !force && updateRemoteInFlight.has(key) ) {
+		if ( diagnostics !== null ) { diagnostics.cache = 'shared' }
+		return updateRemoteInFlight.get(key)
+	}
 
 	const lookupPromise = lookup().then((result) => {
 		setUpdateRemoteCacheRecord(key, result)
@@ -1200,9 +1712,33 @@ async function cachedRemoteUpdate(key, force, lookup) {
 }
 
 ipcMain.handle('settings:site:githubLatest', async (_, sourceURL, force = false) =>
-	cachedRemoteUpdate(`github:v2:${sourceURL}`, force, () => getGitHubLatestUpdate(sourceURL)))
+	measuredRemoteUpdate(`github:v2:${sourceURL}`, force, () => getGitHubLatestUpdate(sourceURL)))
 ipcMain.handle('settings:site:modHubLatest', async (_, modHubID, force = false) =>
-	cachedRemoteUpdate(`modhub:${modHubID}`, force, () => getModHubLatestUpdate(modHubID, force)))
+	measuredRemoteUpdate(`modhub:${modHubID}`, force, () => getModHubLatestUpdate(modHubID, force)))
+ipcMain.handle('vault:updateModHubCatalogue', (_, modHubIDs = []) => {
+	const cachePaths = [funcLib.modHub.path_22, funcLib.modHub.path_25]
+	const cacheTimes = cachePaths.map((cachePath) => {
+		if ( typeof cachePath !== 'string' || !fs.existsSync(cachePath) ) { return null }
+		try { return fs.statSync(cachePath).mtimeMs } catch { return null }
+	})
+	const fresh = cacheTimes.every((modifiedAt) => Number.isFinite(modifiedAt)) &&
+		Math.min(...cacheTimes) >= Date.now() - (7 * 60 * 60 * 1000)
+	const versions = {}
+	const pageVersions = {}
+	const categories = {}
+	for ( const rawID of Array.isArray(modHubIDs) ? modHubIDs : [] ) {
+		const modHubID = Number(rawID)
+		if ( !Number.isSafeInteger(modHubID) || modHubID <= 0 ) { continue }
+		const version = serveIPC.modCollect.modHubVersionModHubId(modHubID)
+		if ( typeof version === 'string' && version.trim() !== '' ) { versions[modHubID] = version.trim() }
+		const metadata = getCachedModHubMetadata(modHubID)
+		if ( metadata?.ok === true && typeof metadata.version === 'string' && metadata.version.trim() !== '' ) {
+			pageVersions[modHubID] = metadata.version.trim()
+		}
+		if ( typeof metadata?.category === 'string' && metadata.category.trim() !== '' ) { categories[modHubID] = metadata.category.trim() }
+	}
+	return { categories, fresh, pageVersions, versions }
+})
 ipcMain.handle('settings:site:sourceInfo', (_, sourceURL) => getUpdateSourceInfo(sourceURL))
 ipcMain.handle('vault:updateCheckPerformance', (_, payload = {}) => {
 	const durationMS = Number.isFinite(payload.durationMS) ? payload.durationMS.toFixed(1) : '0.0'
@@ -1211,6 +1747,12 @@ ipcMain.handle('vault:updateCheckPerformance', (_, payload = {}) => {
 	const skipped = Number.isFinite(payload.skipped) ? payload.skipped.toString() : '0'
 	const force = payload.force === true
 	serveIPC.log.info('performance', `Vault update check took ${durationMS} ms groups=${groups} candidates=${candidates} skipped=${skipped} force=${force.toString()}`)
+	for ( const source of ['modhub', 'github'] ) {
+		const stats = payload.sources?.[source]
+		if ( !stats ) { continue }
+		const fields = Object.entries(stats).filter(([, value]) => Number.isFinite(value)).map(([key, value]) => `${key}=${value.toFixed(1)}`).join(' ')
+		serveIPC.log.info('performance', `Vault update check source=${source} ${fields}`)
+	}
 	return { ok : true }
 })
 
@@ -1549,6 +2091,36 @@ function safePreviewImage(value) {
 	return null
 }
 
+function safeRemoteImageURL(value) {
+	if ( typeof value !== 'string' || value.trim() === '' ) { return null }
+	try {
+		const url = new URL(decodeHTMLEntities(value.trim()), 'https://www.farming-simulator.com/')
+		if ( url.protocol !== 'https:' ) { return null }
+		if ( !/\.(?:jpe?g|png|webp)(?:$|\?)/iu.test(url.toString()) ) { return null }
+		return url.toString()
+	} catch {
+		return null
+	}
+}
+
+function mergeModHubScreenshots(screenshotLists, limit = 24) {
+	const screenshots = []
+	const seenImages = new Set()
+
+	for ( const screenshot of screenshotLists.flat()) {
+		const url = safeRemoteImageURL(screenshot?.url ?? screenshot)
+		if ( url === null || seenImages.has(url) ) { continue }
+		seenImages.add(url)
+		screenshots.push({
+			name : typeof screenshot?.name === 'string' && screenshot.name !== '' ? screenshot.name : 'ModHub screenshot',
+			url,
+		})
+		if ( screenshots.length >= limit ) { break }
+	}
+
+	return screenshots
+}
+
 function mergeStoreItemPreviews(previewLists, limit = 12) {
 	const previews = []
 	const seenImages = new Set()
@@ -1810,6 +2382,7 @@ function collectionModVaultMetadata(modRecord, collectKey, context = {}) {
 		modHubCategoryPath : modHubMetadata?.categoryPath ?? [],
 		modHubID       : modHubRecord.id ?? null,
 		modHubReleased : modHubMetadata?.released ?? null,
+		modHubScreenshots : mergeModHubScreenshots([modHubMetadata?.screenshots ?? []]),
 		modHubVersion  : modHubRecord.version ?? null,
 		modIcon        : modRecord.modDesc?.iconImage ?? null,
 		modName        : modRecord.fileDetail.shortName,
@@ -1827,7 +2400,7 @@ function collectionModVaultMetadata(modRecord, collectKey, context = {}) {
 function getCachedModHubMetadata(modHubID, cachedModHubMetadata = null) {
 	if ( modHubID === null || typeof modHubID === 'undefined' ) { return null }
 	if ( cachedModHubMetadata !== null ) { return cachedModHubMetadata[modHubID] ?? null }
-	return serveIPC.storeLibrary.get(`modHub.${modHubID}`, null)
+	return getModHubMetadataSnapshot()[modHubID] ?? null
 }
 
 function modHubPageUnavailable(metadata) {
@@ -1837,7 +2410,7 @@ function modHubPageUnavailable(metadata) {
 function modHubCacheFresh(record) {
 	const checkedAt = new Date(record?.checkedAt ?? 0)
 	if ( Number.isNaN(checkedAt.getTime()) ) { return false }
-	return (Date.now() - checkedAt.getTime()) < 1000 * 60 * 60 * 24 * 14
+	return (Date.now() - checkedAt.getTime()) < (record?.ok === true ? 1000 * 60 * 60 * 24 * 14 : UPDATE_REMOTE_FAILURE_CACHE_MS)
 }
 
 function modHubTextLines(html) {
@@ -1921,6 +2494,39 @@ function extractModHubAuthorURL(html) {
 	return null
 }
 
+function extractModHubScreenshots(html, limit = 24) {
+	const screenshots = []
+	const seenImages = new Set()
+	const decodedHTML = decodeHTMLEntities(html)
+	const addImage = (rawURL, rawLabel = '') => {
+		if ( screenshots.length >= limit ) { return }
+		const url = safeRemoteImageURL(rawURL)
+		if ( url === null || seenImages.has(url) ) { return }
+		const lowerURL = url.toLowerCase()
+		if ( /(?:favicon|logo|icon|button|badge|flag|qrcode|avatar|brand)/iu.test(lowerURL) ) { return }
+		if ( !/(?:screenshot|screen|image|modhub|storage|upload)/iu.test(lowerURL) ) { return }
+		seenImages.add(url)
+		screenshots.push({
+			name : typeof rawLabel === 'string' && rawLabel.trim() !== '' ? rawLabel.trim() : `ModHub screenshot ${screenshots.length + 1}`,
+			url,
+		})
+	}
+
+	for ( const match of decodedHTML.matchAll(/<img\b[^>]*>/giu) ) {
+		const tag = match[0]
+		const label = tag.match(/\b(?:alt|title)\s*=\s*["']([^"']*)["']/iu)?.[1] ?? ''
+		const sources = [...tag.matchAll(/\b(?:src|data-src|data-full|data-original|data-lazy-src)\s*=\s*["']([^"']+)["']/giu)]
+		for ( const source of sources ) { addImage(source[1], label) }
+	}
+
+	for ( const match of decodedHTML.matchAll(/href\s*=\s*["']([^"']+\.(?:jpe?g|png|webp)(?:\?[^"']*)?)["']/giu) ) {
+		addImage(match[1])
+	}
+
+	return screenshots
+}
+
+// eslint-disable-next-line complexity
 async function fetchModHubMetadata(modHubID, { force = false } = {}) {
 	if ( modHubID === null || typeof modHubID === 'undefined' ) { return null }
 
@@ -1931,7 +2537,9 @@ async function fetchModHubMetadata(modHubID, { force = false } = {}) {
 		cached !== null &&
 		modHubCacheFresh(cached) &&
 		Object.prototype.hasOwnProperty.call(cached, 'authorURL') &&
-		Object.prototype.hasOwnProperty.call(cached, 'released')
+		Object.prototype.hasOwnProperty.call(cached, 'released') &&
+		Object.prototype.hasOwnProperty.call(cached, 'screenshots') &&
+		Object.prototype.hasOwnProperty.call(cached, 'category')
 	) { return cached }
 
 	const url = funcLib.general.doModHub(idString)
@@ -1946,31 +2554,43 @@ async function fetchModHubMetadata(modHubID, { force = false } = {}) {
 		id           : idString,
 		ok           : false,
 		released     : null,
+		screenshots  : [],
 		url,
 		version      : null,
 	}
 
 	try {
-		const response = await fetchWithTimeout(url)
-		if ( !response.ok ) { throw new Error(`ModHub returned ${response.status}`) }
-		const html = await response.text()
+		const html = await fetchWithTimeout(url, {}, async (response) => {
+			if ( !response.ok ) { throw new Error(`ModHub returned ${response.status}`) }
+			return response.text()
+		})
+		const parseStartedAt = performance.now()
 		const compactText = modHubTextLines(html)
+		if ( compactText.some((line) => /^Error: Mod not found$/iu.test(line)) ) { throw new Error('modhub_listing_not_found') }
 		const category = extractModHubCategory(html, compactText)
 		metadata.category = category
-		metadata.categoryPath = category === null ? [] : [category]
+		metadata.categoryPath = category === null ? [] : category.split(/\s+-\s+/u).map((part) => part.trim()).filter((part) => part !== '')
 		metadata.authorURL = extractModHubAuthorURL(html)
 		metadata.author = extractModHubDetail(compactText, 'author')
 		metadata.downloadURL = extractModHubDownloadURL(html)
 		metadata.fileName = extractModHubDetail(compactText, 'filename')
 		metadata.released = extractModHubDetail(compactText, 'released')
+		metadata.screenshots = extractModHubScreenshots(html)
 		metadata.version = extractModHubDetail(compactText, 'version')
 		metadata.ok = category !== null || metadata.fileName !== null || metadata.version !== null
+		const diagnostics = remoteCheckDiagnostics.getStore()
+		if ( diagnostics ) { diagnostics.parseMS = performance.now() - parseStartedAt }
 	} catch (err) {
 		metadata.error = err.message
 	}
 
-	serveIPC.storeLibrary.set(`modHub.${idString}`, metadata)
-	invalidateModLibrarySummary()
+	// Failed refreshes must not erase previously successful descriptive metadata.
+	if ( metadata.ok || cached?.ok !== true ) {
+		getModHubMetadataSnapshot()[idString] = metadata
+		pendingModHubMetadata.set(idString, metadata)
+		scheduleUpdateRemoteCacheFlush()
+		invalidateModLibrarySummary()
+	}
 	return metadata
 }
 
@@ -1983,10 +2603,13 @@ async function getModHubLatestUpdate(modHubID, force = false) {
 	const cached = getCachedModHubMetadata(modHubID)
 	const metadata = await fetchModHubMetadata(modHubID, {
 		force : force ||
+			Date.now() - new Date(cached?.checkedAt ?? 0).getTime() >= UPDATE_REMOTE_CACHE_MS ||
 			cached?.downloadURL === null ||
 			typeof cached?.downloadURL === 'undefined' ||
 			!Object.prototype.hasOwnProperty.call(cached ?? {}, 'authorURL') ||
-			!Object.prototype.hasOwnProperty.call(cached ?? {}, 'released'),
+			!Object.prototype.hasOwnProperty.call(cached ?? {}, 'released') ||
+			!Object.prototype.hasOwnProperty.call(cached ?? {}, 'screenshots') ||
+			!Object.prototype.hasOwnProperty.call(cached ?? {}, 'category'),
 	})
 	if ( metadata?.ok !== true || typeof metadata.version !== 'string' ) {
 		return { ok : false, error : metadata?.error ?? 'modhub_metadata_unavailable' }
@@ -1996,11 +2619,14 @@ async function getModHubLatestUpdate(modHubID, force = false) {
 	return {
 		authorURL : metadata.authorURL,
 		assetName,
+		category : metadata.category,
+		categoryPath : metadata.categoryPath ?? [],
 		downloadURL : metadata.downloadURL,
 		hasDownload : typeof metadata.downloadURL === 'string' && typeof assetName === 'string' && assetName.toLowerCase().endsWith('.zip'),
 		modHubID    : metadata.id,
 		ok          : true,
 		released    : metadata.released,
+		screenshots : mergeModHubScreenshots([metadata.screenshots ?? []]),
 		source      : 'modhub',
 		url         : metadata.url,
 		version     : metadata.version,
@@ -2079,11 +2705,33 @@ function defaultModLibraryFolder() {
 	return path.join(app.getPath('userData'), 'mod-library')
 }
 
+function installedModLibraryFolder() {
+	const installFolder = app.isPackaged ? path.dirname(app.getPath('exe')) : process.cwd()
+	return path.join(installFolder, 'mod-library')
+}
+
+function existingModLibraryFolderHasData(folderPath) {
+	try {
+		const filesFolder = path.join(folderPath, 'files')
+		return fs.existsSync(filesFolder) && fs.readdirSync(filesFolder).length !== 0
+	} catch {
+		return false
+	}
+}
+
 function modLibraryFolder() {
 	const storedFolder = serveIPC.storeLibrary.get('vaultFolder', '')
-	return typeof storedFolder === 'string' && storedFolder.trim() !== '' && path.isAbsolute(storedFolder) ?
-		path.resolve(storedFolder) :
-		defaultModLibraryFolder()
+	if ( typeof storedFolder === 'string' && storedFolder.trim() !== '' && path.isAbsolute(storedFolder) ) {
+		return path.resolve(storedFolder)
+	}
+
+	const installedFolder = installedModLibraryFolder()
+	const userDefaultFolder = defaultModLibraryFolder()
+	if ( !sameFileSystemPath(installedFolder, userDefaultFolder) && existingModLibraryFolderHasData(installedFolder) && !existingModLibraryFolderHasData(userDefaultFolder) ) {
+		return installedFolder
+	}
+
+	return userDefaultFolder
 }
 
 function modLibraryFilesFolder() {
@@ -2246,20 +2894,39 @@ async function copyModLibraryFiles(sourceFolder, targetFolder, onProgress = null
 	return stats
 }
 
-async function moveModLibraryFolder(onProgress = null) {
-	const currentFolder = modLibraryFolder()
-	const currentFilesFolder = modLibraryFilesFolder()
-	const result = await dialog.showOpenDialog(serveIPC.windowLib.win.vault, {
+async function chooseModLibraryFolder(parentWindow = null) {
+	const dialogOptions = {
 		buttonLabel : 'Use this folder',
 		message     : 'Choose a folder for the Mod Vault.',
 		properties  : ['openDirectory', 'createDirectory'],
 		title       : 'Choose Mod Vault folder',
-	})
+	}
+	const hasParentWindow = parentWindow !== null && typeof parentWindow.isDestroyed === 'function' && !parentWindow.isDestroyed()
+	const result = hasParentWindow ? await dialog.showOpenDialog(parentWindow, dialogOptions) : await dialog.showOpenDialog(dialogOptions)
 	if ( result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0 ) {
+		return null
+	}
+	return path.resolve(result.filePaths[0])
+}
+
+async function moveModLibraryFolder(onProgress = null, targetFolderOverride = null, parentWindow = null) {
+	return withVaultMutation(() => moveModLibraryFolderImpl(onProgress, targetFolderOverride, parentWindow))
+}
+
+function emitVaultMoveProgress(onProgress, label, value = null) {
+	if ( typeof onProgress === 'function' ) { onProgress({ label, value }) }
+}
+
+async function moveModLibraryFolderImpl(onProgress = null, targetFolderOverride = null, parentWindow = null) {
+	const currentFolder = modLibraryFolder()
+	const currentFilesFolder = modLibraryFilesFolder()
+	const targetFolder = typeof targetFolderOverride === 'string' && targetFolderOverride.trim() !== '' ?
+		path.resolve(targetFolderOverride) :
+		await chooseModLibraryFolder(parentWindow)
+	if ( targetFolder === null ) {
 		return { cancelled : true, ok : false }
 	}
 
-	const targetFolder = path.resolve(result.filePaths[0])
 	if ( sameFileSystemPath(targetFolder, currentFolder) ) {
 		return { ok : false, error : 'That folder is already the active Vault folder.' }
 	}
@@ -2270,12 +2937,15 @@ async function moveModLibraryFolder(onProgress = null) {
 		return { ok : false, error : 'Choose an empty folder, not a parent folder that already contains the current Vault.' }
 	}
 
+	emitVaultMoveProgress(onProgress, 'Preparing Vault move...')
+
 	await fsPromise.mkdir(targetFolder, { recursive : true })
 	if ( !await targetVaultFolderIsUsable(targetFolder) ) {
 		return { ok : false, error : 'Choose an empty folder or a previous partial Vault move folder.' }
 	}
 
 	const targetFilesFolder = path.join(targetFolder, 'files')
+	emitVaultMoveProgress(onProgress, 'Checking Vault files to move...')
 	const copyStats = await copyModLibraryFiles(currentFilesFolder, targetFilesFolder, onProgress)
 
 	const records = getRawStoredModLibraryRecords()
@@ -2347,20 +3017,48 @@ let modLibraryIndexWarmupStarted = false
 let modLibraryIndexEntrySnapshot = null
 let modLibraryIndexIdleQueue = []
 let modLibraryIndexIdleTimer = null
+let modLibraryIndexCleanupTimer = null
+let modLibraryIndexRevision = 0
 let modFolderScanStartedAt = null
 
-function invalidateModLibrarySummary() {
+function scheduleModLibraryIndexCleanup(delay = 30000) {
+	clearTimeout(modLibraryIndexCleanupTimer)
+	modLibraryIndexCleanupTimer = setTimeout(() => {
+		modLibraryIndexCleanupTimer = null
+		const startedAt = performance.now()
+		fsPromise.rm(modLibraryIndexFolder(), { force : true, recursive : true })
+			.then(() => {
+				serveIPC.log.info('performance', `Deferred Vault index cleanup took ${(performance.now() - startedAt).toFixed(1)} ms`)
+			})
+			.catch((err) => {
+				serveIPC.log.warning('performance', 'Deferred Vault index cleanup failed', err)
+			})
+	}, delay)
+}
+
+function invalidateModLibrarySummary({ deferDiskCleanup = false } = {}) {
 	modLibrarySummaryCache.clear()
 	vaultDetailCache.clear()
 	modLibraryIndexWarmupStarted = false
+	modLibraryIndexRevision++
 	modLibraryIndexEntrySnapshot = null
 	modLibraryIndexIdleQueue = []
 	clearTimeout(modLibraryIndexIdleTimer)
 	modLibraryIndexIdleTimer = null
-	fs.rmSync(modLibraryIndexFolder(), { force : true, recursive : true })
+	if ( deferDiskCleanup ) {
+		scheduleModLibraryIndexCleanup()
+	} else {
+		clearTimeout(modLibraryIndexCleanupTimer)
+		modLibraryIndexCleanupTimer = null
+		fs.rmSync(modLibraryIndexFolder(), { force : true, recursive : true })
+	}
 }
 
 async function wipeModLibraryForTesting() {
+	return withVaultMutation(() => wipeModLibraryForTestingImpl())
+}
+
+async function wipeModLibraryForTestingImpl() {
 	const vaultFolder = modLibraryFolder()
 	const filesFolder = modLibraryFilesFolder()
 	const records = getRawStoredModLibraryRecords()
@@ -2369,6 +3067,9 @@ async function wipeModLibraryForTesting() {
 	updateRemoteCache.clear()
 	updateRemoteInFlight.clear()
 	updateRemoteDiskCache = {}
+	updateRemoteCacheDirty = false
+	modHubMetadataSnapshot = {}
+	pendingModHubMetadata.clear()
 	clearTimeout(updateRemoteCacheFlushTimer)
 	updateRemoteCacheFlushTimer = null
 
@@ -2464,6 +3165,16 @@ function modLibraryEntryMatchesGameKey(entry, gameKey) {
 	return modLibraryEntryGameKeys(entry).includes(gameKey)
 }
 
+function populatedModLibraryIndexGameKeys(entries) {
+	const keys = new Set(['all'])
+	for ( const entry of entries ) {
+		for ( const gameKey of modLibraryEntryGameKeys(entry) ) {
+			keys.add(gameKey)
+		}
+	}
+	return modLibraryIndexGameKeys().filter((gameKey) => keys.has(gameKey))
+}
+
 function getVaultDetailRecord(hash) {
 	if ( vaultDetailCache.has(hash) ) { return vaultDetailCache.get(hash) }
 
@@ -2491,6 +3202,7 @@ function getVaultDetailRecord(hash) {
 		isVaultRecord         : true,
 		sourceLookupName      : canonicalModName,
 		sourceURL             : vaultDetailSourceURL(record, canonicalModName),
+		modHubScreenshots     : mergeModHubScreenshots([record.modHubScreenshots ?? []]),
 		vaultFileName         : record.fileName ?? path.basename(record.filePath),
 		vaultHash             : hash,
 		vaultPath             : record.filePath,
@@ -2691,8 +3403,13 @@ async function tryIncrementalVaultCollectionImport(filePath, collectionName, rec
 	return true
 }
 
+async function registerModLibraryFile(filePath, metadata = {}, suppliedTimingStats = null, options = {}) {
+	return withVaultMutation(() => registerModLibraryFileImpl(filePath, metadata, suppliedTimingStats, options))
+}
+
 // eslint-disable-next-line complexity
-async function registerModLibraryFile(filePath, metadata = {}, timingStats = null, options = {}) {
+async function registerModLibraryFileImpl(filePath, metadata = {}, suppliedTimingStats = null, options = {}) {
+	const timingStats = suppliedTimingStats ?? modUpdateDiagnostics.getStore() ?? null
 	const registerStartedAt = performance.now()
 	const deferStore = options.deferStore === true
 	const deferInvalidate = options.deferInvalidate === true
@@ -2752,6 +3469,7 @@ async function registerModLibraryFile(filePath, metadata = {}, timingStats = nul
 	}
 
 	stepStartedAt = performance.now()
+	const modHubCategoryPath = Array.isArray(metadata.modHubCategoryPath) ? metadata.modHubCategoryPath.join(' > ') : ''
 	const nextRecord = {
 		...existingRecord,
 		collections : uniqueCleanArray([...(existingRecord.collections ?? []), metadata.collectionName]),
@@ -2767,9 +3485,10 @@ async function registerModLibraryFile(filePath, metadata = {}, timingStats = nul
 		authors      : uniqueCleanArray([...(existingRecord.authors ?? []), metadata.author]),
 		mapConfigFiles : uniqueCleanArray([...(existingRecord.mapConfigFiles ?? []), metadata.mapConfigFile]),
 		modHubCategories : uniqueCleanArray([...(existingRecord.modHubCategories ?? []), metadata.modHubCategory]),
-		modHubCategoryPaths : uniqueCleanArray([...(existingRecord.modHubCategoryPaths ?? []), ...(metadata.modHubCategoryPath ?? [])]),
+		modHubCategoryPaths : uniqueCleanArray([...(existingRecord.modHubCategoryPaths ?? []), modHubCategoryPath]),
 		modHubIDs      : uniqueCleanArray([...(existingRecord.modHubIDs ?? []), metadata.modHubID === null || typeof metadata.modHubID === 'undefined' ? null : metadata.modHubID.toString()]),
 		modHubReleasedDates : uniqueCleanArray([...(existingRecord.modHubReleasedDates ?? []), metadata.modHubReleased]),
+		modHubScreenshots : mergeModHubScreenshots([existingRecord.modHubScreenshots ?? [], metadata.modHubScreenshots ?? []]),
 		modHubVersions : uniqueCleanArray([...(existingRecord.modHubVersions ?? []), metadata.modHubVersion]),
 		modIcon     : metadata.modIcon ?? existingRecord.modIcon ?? null,
 		modNames    : normalizedVaultModNames([metadata.modName, ...(existingRecord.modNames ?? [])]),
@@ -2825,19 +3544,25 @@ async function registerModLibraryFile(filePath, metadata = {}, timingStats = nul
 	}
 }
 
-function findCachedModLibraryFile(metadata = {}) {
+function findCachedModLibraryFile(metadata = {}, recordsOverride = null) {
+	const startedAt = performance.now()
+	try { return findCachedModLibraryMatch(metadata, recordsOverride) } finally {
+		addPerformanceStat(modUpdateDiagnostics.getStore(), 'cacheLookupMS', performance.now() - startedAt)
+	}
+}
+
+function findCachedModLibraryMatch(metadata = {}, recordsOverride = null) {
 	const targetModName = normalizeVaultModName(metadata.modName)
 	if ( targetModName === '' || typeof metadata.version !== 'string' ) { return null }
 
-	const records = getStoredModLibraryRecords()
+	const records = typeof recordsOverride === 'object' && recordsOverride !== null ? recordsOverride : getStoredModLibraryRecords()
 	return Object.values(records).find((record) => {
-		if ( typeof record?.filePath !== 'string' || !fs.existsSync(record.filePath) ) { return false }
+		if ( typeof record?.filePath !== 'string' ) { return false }
 		if ( !normalizedVaultModNames(record.modNames).includes(targetModName) ) { return false }
 		if ( !Array.isArray(record.versions) || !record.versions.includes(metadata.version) ) { return false }
-		if ( typeof metadata.sourceURL === 'string' && metadata.sourceURL !== '' && typeof record.sourceURL === 'string' ) {
-			return record.sourceURL === metadata.sourceURL
-		}
-		return true
+		if ( typeof metadata.sourceURL === 'string' && metadata.sourceURL !== '' && typeof record.sourceURL === 'string' && record.sourceURL !== metadata.sourceURL ) { return false }
+		incrementPerformanceStat(modUpdateDiagnostics.getStore(), 'cacheFileChecks')
+		return fs.existsSync(record.filePath)
 	}) ?? null
 }
 
@@ -3045,7 +3770,7 @@ function getModLibraryEntries({ verifyFiles = true } = {}) {
 	const historyEntries = serveIPC.storeHistory.get('entries', [])
 	const currentCollectionNames = currentVaultCollectionNames()
 	const currentCollectionsByModName = currentVaultCollectionNamesByModName()
-	const cachedModHubMetadata = serveIPC.storeLibrary.get('modHub', {})
+	const cachedModHubMetadata = getModHubMetadataSnapshot()
 	const savedIDsByNormalizedName = modHubSavedIDsByNormalizedName(records)
 	const retentionCount = getModLibraryRetentionCount()
 	const usedHashes = new Set(historyEntries.flatMap((entry) => [entry.backupHash, entry.currentHash]).filter((value) => typeof value === 'string'))
@@ -3067,6 +3792,8 @@ function getModLibraryEntries({ verifyFiles = true } = {}) {
 			const sources = Array.isArray(record.sources) ? record.sources : []
 			const isUsed = usedHashes.has(hash) || usedPaths.has(record.filePath)
 			const collections = Array.isArray(record.collections) ? record.collections.filter((collectionName) => currentCollectionNames.has(collectionName)) : []
+			const modNames = normalizedVaultModNames(Array.isArray(record.modNames) && record.modNames.length !== 0 ? record.modNames : record.fileName)
+			const savedSourceURL = modNames.map((modName) => serveIPC.storeSites.get(modName, '')).find((sourceURL) => sourceURL !== '') ?? ''
 			const currentCollections = uniqueCleanArray(normalizedVaultModNames([
 				...(Array.isArray(record.modNames) ? record.modNames : []),
 				record.fileName,
@@ -3096,16 +3823,17 @@ function getModLibraryEntries({ verifyFiles = true } = {}) {
 				modHubMatchConfidence : modHubState.confidence,
 				modHubMatchMethod : modHubState.method,
 				modHubReleasedDates : Array.isArray(record.modHubReleasedDates) ? record.modHubReleasedDates : [],
+				modHubScreenshots : Array.isArray(record.modHubScreenshots) ? record.modHubScreenshots : [],
 				modHubStatus   : modHubState.status,
 				modHubURL      : modHubState.url,
 				modHubVersions : Array.isArray(record.modHubVersions) ? record.modHubVersions : [],
 				modIcon      : record.modIcon ?? null,
-				modNames     : normalizedVaultModNames(Array.isArray(record.modNames) && record.modNames.length !== 0 ? record.modNames : record.fileName),
+				modNames,
 				modTypes     : Array.isArray(record.modTypes) ? record.modTypes : [],
 				scriptFiles  : Number.isFinite(record.scriptFiles) ? record.scriptFiles : 0,
 				size         : size,
 				sources      : sources,
-				sourceURL    : record.sourceURL ?? null,
+				sourceURL    : savedSourceURL !== '' ? savedSourceURL : record.sourceURL ?? null,
 				storeItemPreviews : Array.isArray(record.storeItemPreviews) ? record.storeItemPreviews : [],
 				storeItems   : Number.isFinite(record.storeItems) ? record.storeItems : 0,
 				storeItemTypes : Array.isArray(record.storeItemTypes) ?
@@ -3177,6 +3905,10 @@ function getModLibraryCleanupPreview(entries = getModLibraryEntries()) {
 }
 
 async function cleanupUnusedModLibraryFiles({ hashes } = {}) {
+	return withVaultMutation(() => cleanupUnusedModLibraryFilesImpl({ hashes }))
+}
+
+async function cleanupUnusedModLibraryFilesImpl({ hashes } = {}) {
 	if ( !Array.isArray(hashes) || hashes.length === 0 ) { throw new Error('No unused Vault ZIPs were selected for cleanup.') }
 
 	const selectedHashes = uniqueCleanArray(hashes)
@@ -3303,6 +4035,7 @@ function modLibrarySummaryForEntries(entries) {
 function writeModLibraryIndex(gameKey, summary) {
 	fs.mkdirSync(modLibraryIndexFolder(), { recursive : true })
 	fs.writeFileSync(modLibraryIndexFilePath(gameKey), JSON.stringify({
+		revision : modLibraryIndexRevision,
 		schema  : MOD_LIBRARY_INDEX_SCHEMA,
 		summary,
 		writtenAt : new Date().toISOString(),
@@ -3312,7 +4045,12 @@ function writeModLibraryIndex(gameKey, summary) {
 function readModLibraryIndex(gameKey) {
 	try {
 		const payload = JSON.parse(fs.readFileSync(modLibraryIndexFilePath(gameKey)))
-		if ( payload?.schema !== MOD_LIBRARY_INDEX_SCHEMA || typeof payload?.summary !== 'object' || payload.summary === null ) {
+		if (
+			payload?.schema !== MOD_LIBRARY_INDEX_SCHEMA ||
+			payload?.revision !== modLibraryIndexRevision ||
+			typeof payload?.summary !== 'object' ||
+			payload.summary === null
+		) {
 			return null
 		}
 		return payload.summary
@@ -3336,6 +4074,9 @@ function buildModLibraryIndex(gameKey, entries) {
 	const gameEntries = sourceEntries.filter((entry) => modLibraryEntryMatchesGameKey(entry, gameKey))
 	const summary = modLibrarySummaryForEntries(gameEntries)
 	modLibrarySummaryCache.set(gameKey, summary)
+	if ( gameKey !== 'all' && gameEntries.length === sourceEntries.length ) {
+		modLibrarySummaryCache.set('all', summary)
+	}
 	writeModLibraryIndex(gameKey, summary)
 	serveIPC.log.info('performance', `Built Vault index ${gameKey} for ${gameEntries.length} of ${sourceEntries.length} stored ZIPs in ${(performance.now() - startedAt).toFixed(1)} ms`)
 	return summary
@@ -3372,6 +4113,12 @@ function scheduleNextModLibraryIdleIndex(delay = 10000) {
 			scheduleNextModLibraryIdleIndex(5000)
 			return
 		}
+		const idleDelay = mainRendererIdleDelay()
+		if ( idleDelay > 0 ) {
+			serveIPC.log.info('performance', `Vault idle index warm-up deferred; main renderer active wait=${idleDelay.toFixed(0)} ms`)
+			scheduleNextModLibraryIdleIndex(Math.max(2500, idleDelay))
+			return
+		}
 
 		const nextGameKey = modLibraryIndexIdleQueue.shift()
 		if ( typeof nextGameKey === 'undefined' ) {
@@ -3398,13 +4145,22 @@ function scheduleModLibraryIndexesAfterScan(delay = 2500) {
 			scheduleModLibraryIndexesAfterScan(2500)
 			return
 		}
+		const idleDelay = mainRendererIdleDelay()
+		if ( idleDelay > 0 ) {
+			serveIPC.log.info('performance', `Vault active-game index warm-up deferred; main renderer active wait=${idleDelay.toFixed(0)} ms`)
+			scheduleModLibraryIndexesAfterScan(Math.max(2500, idleDelay))
+			return
+		}
 
 		if ( modLibraryIndexWarmupStarted ) { return }
 		modLibraryIndexWarmupStarted = true
 		const activeGameKey = modLibraryRequestedGameKey(null)
 		serveIPC.log.info('performance', `Starting active-game Vault index warm-up for ${activeGameKey}`)
 		warmModLibraryIndex(activeGameKey)
-		modLibraryIndexIdleQueue = modLibraryIndexGameKeys().filter((gameKey) => gameKey !== activeGameKey)
+		modLibraryIndexIdleQueue = populatedModLibraryIndexGameKeys(getModLibraryIndexEntrySnapshot())
+			.filter((gameKey) => typeof modLibrarySummaryCache.get(gameKey) === 'undefined')
+			.filter((gameKey) => gameKey !== activeGameKey)
+		serveIPC.log.info('performance', `Vault idle index warm-up queue prepared keys=${modLibraryIndexIdleQueue.join(',') || 'none'}`)
 		scheduleNextModLibraryIdleIndex(10000)
 	}, delay)
 }
@@ -3490,29 +4246,68 @@ function dependencyListForVaultHash(hash) {
 	}
 }
 
-function noteWarningForVaultRecord(record) {
+function noteWarningForVaultRecord(record, notes = null) {
 	const noteKey = vaultNoteKey(record.modNames?.[0] ?? path.parse(record.fileName ?? '').name)
-	const note = getVaultNotes()[noteKey]?.note
+	const vaultNotes = notes ?? getVaultNotes()
+	const note = vaultNotes[noteKey]?.note
 	if ( typeof note !== 'string' || note.trim() === '' ) { return null }
 	const conflictPattern = /\b(conflict|incompatible|crash|broken|avoid|problem|issue)\b/iu
 	if ( !conflictPattern.test(note) ) { return null }
 	return note
 }
 
-function vaultCopyPreviewItem(record, hash, selectedCollection) {
+function collectionModIndex(collectionKey) {
+	const collection = serveIPC.modCollect.allModList?.[collectionKey]
+	if ( typeof collection?.mods !== 'object' ) { return new Map() }
+	const modIndex = new Map()
+	for ( const mod of Object.values(collection.mods) ) {
+		const shortName = mod?.fileDetail?.shortName
+		if ( typeof shortName === 'string' && shortName !== '' && !modIndex.has(shortName) ) {
+			modIndex.set(shortName, mod)
+		}
+	}
+	return modIndex
+}
+
+function folderFileNameSet(folderPath) {
+	try {
+		return new Set(fs.readdirSync(folderPath, { withFileTypes : true })
+			.filter((entry) => entry.isFile())
+			.map((entry) => entry.name.toLocaleLowerCase()))
+	} catch {
+		return null
+	}
+}
+
+function sourceFileExists(record) {
+	return typeof record.filePath === 'string' && fs.existsSync(record.filePath)
+}
+
+// eslint-disable-next-line complexity
+function vaultCopyPreviewItem(record, hash, selectedCollection, { collectionMods = null, includeDependencies = true, notes = null, stats = null, targetFileNames = null } = {}) {
 	const fileName = safeDownloadFileName(record.fileName ?? path.basename(record.filePath ?? ''))
 	const modName = record.modNames?.[0] ?? path.basename(fileName, path.extname(fileName))
 	const targetPath = path.join(selectedCollection.path, fileName)
-	const targetExists = fs.existsSync(targetPath)
-	const existingMod = getCollectionModRecord(selectedCollection.key, path.basename(fileName, path.extname(fileName)))
+	const targetExistsStartedAt = performance.now()
+	const targetExists = targetFileNames instanceof Set ? targetFileNames.has(fileName.toLocaleLowerCase()) : fs.existsSync(targetPath)
+	addPerformanceStat(stats, 'targetExistsMS', performance.now() - targetExistsStartedAt)
+	const shortName = path.basename(fileName, path.extname(fileName))
+	const existingMod = collectionMods instanceof Map ? (collectionMods.get(shortName) ?? null) : getCollectionModRecord(selectedCollection.key, shortName)
 	const targetVersion = existingMod?.modDesc?.version ?? null
 	const vaultVersion = newestKnownVersion(record.versions)
+	const versionCompareStartedAt = performance.now()
 	const versionComparison = typeof targetVersion === 'string' && typeof vaultVersion === 'string' ?
 		compareModVersions(vaultVersion, targetVersion) :
 		Number.NaN
+	addPerformanceStat(stats, 'versionCompareMS', performance.now() - versionCompareStartedAt)
 	const warnings = []
-	const dependencies = dependencyListForVaultHash(hash)
-	const conflictNote = noteWarningForVaultRecord(record)
+	const dependenciesStartedAt = performance.now()
+	const dependencies = includeDependencies ? dependencyListForVaultHash(hash) : []
+	addPerformanceStat(stats, 'dependenciesMS', performance.now() - dependenciesStartedAt)
+	const noteCheckStartedAt = performance.now()
+	const conflictNote = noteWarningForVaultRecord(record, notes)
+	addPerformanceStat(stats, 'noteCheckMS', performance.now() - noteCheckStartedAt)
+	const warningBuildStartedAt = performance.now()
 
 	if ( targetExists ) {
 		warnings.push(`${fileName} already exists in ${selectedCollection.name}; copying will replace it and save a backup first.`)
@@ -3532,6 +4327,7 @@ function vaultCopyPreviewItem(record, hash, selectedCollection) {
 	if ( conflictNote !== null ) {
 		warnings.push('This mod has a Vault note mentioning a possible conflict or issue.')
 	}
+	addPerformanceStat(stats, 'warningBuildMS', performance.now() - warningBuildStartedAt)
 
 	return {
 		conflictNote,
@@ -3549,17 +4345,44 @@ function vaultCopyPreviewItem(record, hash, selectedCollection) {
 	}
 }
 
-async function previewVaultCopyToCollection({ collectionKey, hashes } = {}) {
+async function previewVaultCopyToCollection({ collectionKey, hashes, includeDependencies = true } = {}) {
+	const previewStartedAt = performance.now()
+	let availableCollectionsMs = 0
+	let collectionIndexMs = 0
+	let itemBuildMs = 0
+	let notesLoadMs = 0
+	let recordLookupMs = 0
+	let sourceExistsMs = 0
+	let previewItemMs = 0
+	let targetFileNamesMs = 0
+	let selectedCollectionName = ''
+	let itemCount = 0
 	if ( typeof collectionKey !== 'string' || collectionKey === '' ) { throw new Error('No collection was selected.') }
 	if ( !Array.isArray(hashes) || hashes.length === 0 ) { throw new Error('No Vault ZIPs were selected.') }
 
+	const availableCollectionsStartedAt = performance.now()
 	const availableCollections = await getVaultCollections()
+	availableCollectionsMs = performance.now() - availableCollectionsStartedAt
 	const selectedCollection = availableCollections.find((collection) => collection.key === collectionKey)
 	if ( typeof selectedCollection === 'undefined' ) { throw new Error('The selected collection is no longer available.') }
+	selectedCollectionName = selectedCollection.name
 
+	const collectionIndexStartedAt = performance.now()
+	const collectionMods = collectionModIndex(selectedCollection.key)
+	collectionIndexMs = performance.now() - collectionIndexStartedAt
+	const targetFileNamesStartedAt = performance.now()
+	const targetFileNames = folderFileNameSet(selectedCollection.path)
+	targetFileNamesMs = performance.now() - targetFileNamesStartedAt
 	const records = getStoredModLibraryRecords()
+	const notesLoadStartedAt = performance.now()
+	const notes = getVaultNotes()
+	notesLoadMs = performance.now() - notesLoadStartedAt
+	const previewItemStats = {}
+	const itemBuildStartedAt = performance.now()
 	const items = uniqueCleanArray(hashes).map((hash) => {
+		const recordLookupStartedAt = performance.now()
 		const record = records[hash]
+		recordLookupMs += performance.now() - recordLookupStartedAt
 		if ( typeof record === 'undefined' ) {
 			return {
 				error : 'Vault ZIP record could not be found.',
@@ -3568,7 +4391,10 @@ async function previewVaultCopyToCollection({ collectionKey, hashes } = {}) {
 				warnings : ['Vault ZIP record could not be found.'],
 			}
 		}
-		if ( typeof record.filePath !== 'string' || !fs.existsSync(record.filePath) ) {
+		const sourceExistsStartedAt = performance.now()
+		const exists = sourceFileExists(record)
+		sourceExistsMs += performance.now() - sourceExistsStartedAt
+		if ( !exists ) {
 			return {
 				error : 'Vault ZIP file could not be found on disk.',
 				fileName : record.fileName ?? hash,
@@ -3577,8 +4403,31 @@ async function previewVaultCopyToCollection({ collectionKey, hashes } = {}) {
 				warnings : ['Vault ZIP file could not be found on disk.'],
 			}
 		}
-		return vaultCopyPreviewItem(record, hash, selectedCollection)
+		const previewItemStartedAt = performance.now()
+		const previewItem = vaultCopyPreviewItem(record, hash, selectedCollection, { collectionMods, includeDependencies, notes, stats : previewItemStats, targetFileNames })
+		previewItemMs += performance.now() - previewItemStartedAt
+		return previewItem
 	})
+	itemBuildMs = performance.now() - itemBuildStartedAt
+	itemCount = items.length
+	logPerformanceDuration('Vault copy preview', previewStartedAt, `collection=${JSON.stringify(selectedCollectionName)} items=${itemCount.toString()}`)
+	serveIPC.log.info('performance', [
+		`Vault copy preview internals items=${itemCount.toString()}`,
+		`collections=${availableCollectionsMs.toFixed(1)} ms`,
+		`collectionIndex=${collectionIndexMs.toFixed(1)} ms`,
+		`targetFiles=${targetFileNamesMs.toFixed(1)} ms`,
+		`notes=${notesLoadMs.toFixed(1)} ms`,
+		`items=${itemBuildMs.toFixed(1)} ms`,
+		`recordLookup=${recordLookupMs.toFixed(1)} ms`,
+		`sourceExists=${sourceExistsMs.toFixed(1)} ms`,
+		`previewItems=${previewItemMs.toFixed(1)} ms`,
+		`targetExists=${(previewItemStats.targetExistsMS ?? 0).toFixed(1)} ms`,
+		`versionCompare=${(previewItemStats.versionCompareMS ?? 0).toFixed(1)} ms`,
+		`dependencies=${(previewItemStats.dependenciesMS ?? 0).toFixed(1)} ms`,
+		`noteCheck=${(previewItemStats.noteCheckMS ?? 0).toFixed(1)} ms`,
+		`warnings=${(previewItemStats.warningBuildMS ?? 0).toFixed(1)} ms`,
+		`targetFileSet=${targetFileNames instanceof Set ? targetFileNames.size.toString() : 'unavailable'}`,
+	].join(' '))
 
 	return {
 		collectionName : selectedCollection.name,
@@ -3588,106 +4437,277 @@ async function previewVaultCopyToCollection({ collectionKey, hashes } = {}) {
 	}
 }
 
-// eslint-disable-next-line complexity
-async function copyVaultRecordToCollection({ collectionKey, hash, overwrite = false } = {}) {
-	if ( typeof hash !== 'string' || hash === '' ) { throw new Error('No vault ZIP was selected.') }
-	if ( typeof collectionKey !== 'string' || collectionKey === '' ) { throw new Error('No collection was selected.') }
-
-	const records = getStoredModLibraryRecords()
-	const record = records[hash]
-	if ( typeof record === 'undefined' ) { throw new Error('Vault ZIP record could not be found.') }
-	if ( typeof record.filePath !== 'string' || !fs.existsSync(record.filePath) ) { throw new Error('Vault ZIP file could not be found on disk.') }
-
-	const availableCollections = await getVaultCollections()
-	const selectedCollection = availableCollections.find((collection) => collection.key === collectionKey)
-	if ( typeof selectedCollection === 'undefined' ) { throw new Error('The selected collection is no longer available.') }
-
-	const collectionName = selectedCollection.name
-	const collectionFolder = selectedCollection.path
-
-	await fsPromise.mkdir(collectionFolder, { recursive : true })
-
-	const sourceIntegrity = validateModZipIntegrity(record.filePath, { label : 'Vault ZIP' })
-	const fileName = safeDownloadFileName(record.fileName ?? path.basename(record.filePath))
-	const targetPath = path.join(collectionFolder, fileName)
-	const targetExists = fs.existsSync(targetPath)
-	if ( targetExists && !overwrite ) {
-		return {
-			collectionName,
-			fileName,
-			needsOverwrite : true,
-			ok             : false,
-			targetPath,
-		}
-	}
-
-	const targetModName = path.basename(fileName, path.extname(fileName))
-	const existingMod = getCollectionModRecord(collectionKey, targetModName)
-	const backupResult = targetExists ?
-		await backupModToLibrary(targetPath, {
-			collectionName,
-			fileName,
-			modName    : targetModName,
-			source     : 'Collection',
-			sourceURL  : record.sourceURL ?? null,
-			version    : existingMod?.modDesc?.version ?? null,
-		}) :
-		{
-			backupHash : null,
-			backupPath : null,
-			didBackup  : false,
-		}
-
-	await fsPromise.copyFile(record.filePath, targetPath)
-	const copiedIntegrity = validateModZipIntegrity(targetPath, { expectedVersion : sourceIntegrity.version, label : 'Copied collection ZIP' })
-
-	addCollectionHistoryEntry({
-		action             : 'vault_copied',
-		backupHash         : backupResult.backupHash,
-		backupPath         : backupResult.backupPath,
-		collectionName,
-		currentHash        : record.hash ?? hash,
-		currentLibraryPath : record.filePath,
-		currentVersion     : sourceIntegrity.version ?? (Array.isArray(record.versions) ? (record.versions[0] ?? null) : null),
-		fileName,
-		integrityChecked   : true,
-		integrityVersion   : copiedIntegrity.version,
-		modName            : record.modNames?.[0] ?? targetModName,
-		previousVersion    : existingMod?.modDesc?.version ?? null,
-		replacedExisting   : targetExists,
-		source             : 'Vault',
-		sourceURL          : record.sourceURL ?? null,
-		targetPath,
-	})
-
-	const updatedRecords = getStoredModLibraryRecords()
-	const updatedRecord = updatedRecords[hash]
-	if ( typeof updatedRecord !== 'undefined' ) {
-		updatedRecords[hash] = {
-			...updatedRecord,
-			collections : uniqueCleanArray([...(updatedRecord.collections ?? []), collectionName]),
-			updatedAt   : new Date().toISOString(),
-		}
-		serveIPC.storeLibrary.set('records', updatedRecords)
-		invalidateModLibrarySummary()
-	}
-
-	funcLib.general.toggleFolderDirty()
-	processModFolders(true)
-
-	return {
-		backupHash : backupResult.backupHash,
-		backupPath : backupResult.backupPath,
-		collectionName,
-		fileName,
-		ok : true,
-		replacedExisting : targetExists,
-		targetPath,
-	}
+async function copyVaultRecordToCollection(payload = {}) {
+	return withVaultMutation(() => copyVaultRecordToCollectionImpl(payload))
 }
 
 // eslint-disable-next-line complexity
+async function copyVaultRecordToCollectionImpl({
+	collectionKey,
+	deferFolderScan = false,
+	deferLibraryUpdate = false,
+	hash,
+	historyEntries = null,
+	overwrite = false,
+	recordsSnapshot = null,
+	selectedCollection = null,
+} = {}) {
+	const copyStartedAt = performance.now()
+	const stats = {}
+	let collectionName = ''
+	let fileName = ''
+	let targetExists = false
+	let ok = false
+	let needsOverwrite = false
+	const measureSync = (key, operation) => {
+		const startedAt = performance.now()
+		try { return operation() } finally { addPerformanceStat(stats, key, performance.now() - startedAt) }
+	}
+	const measureAsync = async (key, operation) => {
+		const startedAt = performance.now()
+		try { return await operation() } finally { addPerformanceStat(stats, key, performance.now() - startedAt) }
+	}
+
+	try {
+		if ( typeof hash !== 'string' || hash === '' ) { throw new Error('No vault ZIP was selected.') }
+		if ( typeof collectionKey !== 'string' || collectionKey === '' ) { throw new Error('No collection was selected.') }
+
+		const records = recordsSnapshot ?? measureSync('recordLookup', () => getStoredModLibraryRecords())
+		const record = records[hash]
+		if ( typeof record === 'undefined' ) { throw new Error('Vault ZIP record could not be found.') }
+		if ( typeof record.filePath !== 'string' || !fs.existsSync(record.filePath) ) { throw new Error('Vault ZIP file could not be found on disk.') }
+
+		const collection = selectedCollection ?? await measureAsync('collectionLookup', async () => {
+			const availableCollections = await getVaultCollections()
+			return availableCollections.find((candidate) => candidate.key === collectionKey)
+		})
+		if ( typeof collection === 'undefined' || collection === null ) { throw new Error('The selected collection is no longer available.') }
+
+		collectionName = collection.name
+		const collectionFolder = collection.path
+
+		await measureAsync('targetFolder', async () => fsPromise.mkdir(collectionFolder, { recursive : true }))
+
+		const sourceIntegrity = measureSync('sourceIntegrity', () => validateModZipIntegrity(record.filePath, { label : 'Vault ZIP' }))
+		fileName = safeDownloadFileName(record.fileName ?? path.basename(record.filePath))
+		const targetPath = path.join(collectionFolder, fileName)
+		targetExists = measureSync('targetCheck', () => fs.existsSync(targetPath))
+		if ( targetExists && !overwrite ) {
+			needsOverwrite = true
+			return {
+				collectionName,
+				fileName,
+				needsOverwrite : true,
+				ok             : false,
+				targetPath,
+			}
+		}
+
+		const targetModName = path.basename(fileName, path.extname(fileName))
+		const existingMod = measureSync('existingModLookup', () => getCollectionModRecord(collectionKey, targetModName))
+		const backupResult = targetExists ?
+			await measureAsync('backup', async () => backupModToLibrary(targetPath, {
+				collectionName,
+				fileName,
+				modName    : targetModName,
+				source     : 'Collection',
+				sourceURL  : record.sourceURL ?? null,
+				version    : existingMod?.modDesc?.version ?? null,
+			})) :
+			{
+				backupHash : null,
+				backupPath : null,
+				didBackup  : false,
+			}
+
+		await measureAsync('fileCopy', async () => fsPromise.copyFile(record.filePath, targetPath))
+		const copiedIntegrity = measureSync('copiedIntegrity', () => validateModZipIntegrity(targetPath, { expectedVersion : sourceIntegrity.version, label : 'Copied collection ZIP' }))
+
+		const historyEntry = {
+			action             : 'vault_copied',
+			backupHash         : backupResult.backupHash,
+			backupPath         : backupResult.backupPath,
+			collectionName,
+			currentHash        : record.hash ?? hash,
+			currentLibraryPath : record.filePath,
+			currentVersion     : sourceIntegrity.version ?? (Array.isArray(record.versions) ? (record.versions[0] ?? null) : null),
+			fileName,
+			integrityChecked   : true,
+			integrityVersion   : copiedIntegrity.version,
+			modName            : record.modNames?.[0] ?? targetModName,
+			previousVersion    : existingMod?.modDesc?.version ?? null,
+			replacedExisting   : targetExists,
+			source             : 'Vault',
+			sourceURL          : record.sourceURL ?? null,
+			targetPath,
+		}
+		measureSync('history', () => {
+			if ( Array.isArray(historyEntries) ) {
+				historyEntries.push(cleanCollectionHistoryEntry(historyEntry))
+				return
+			}
+			addCollectionHistoryEntry(historyEntry)
+		})
+
+		measureSync('libraryUpdate', () => {
+			const updatedRecords = deferLibraryUpdate ? records : getStoredModLibraryRecords()
+			const updatedRecord = updatedRecords[hash]
+			if ( typeof updatedRecord !== 'undefined' ) {
+				updatedRecords[hash] = {
+					...updatedRecord,
+					collections : uniqueCleanArray([...(updatedRecord.collections ?? []), collectionName]),
+					updatedAt   : new Date().toISOString(),
+				}
+				if ( !deferLibraryUpdate ) {
+					serveIPC.storeLibrary.set('records', updatedRecords)
+					invalidateModLibrarySummary()
+				}
+			}
+		})
+
+		measureSync('markDirty', () => funcLib.general.toggleFolderDirty())
+		if ( !deferFolderScan ) {
+			measureSync('folderScanDispatch', () => processModFolders(true))
+		}
+
+		ok = true
+		return {
+			backupHash : backupResult.backupHash,
+			backupPath : backupResult.backupPath,
+			collectionName,
+			fileName,
+			folderScanDeferred : deferFolderScan,
+			ok : true,
+			replacedExisting : targetExists,
+			targetPath,
+		}
+	} finally {
+		const phaseText = Object.entries(stats).map(([key, value]) => `${key}=${value.toFixed(1)}`).join(' ')
+		logPerformanceDuration('Vault copy to collection', copyStartedAt, [
+			`ok=${ok.toString()}`,
+			`needsOverwrite=${needsOverwrite.toString()}`,
+			`deferFolderScan=${deferFolderScan.toString()}`,
+			`replaced=${targetExists.toString()}`,
+			`collection=${JSON.stringify(collectionName)}`,
+			`file=${JSON.stringify(fileName || hash)}`,
+			phaseText,
+		].filter((item) => item !== '').join(' '))
+	}
+}
+
+async function copyVaultRecordsToCollectionBatch({ collectionKey, hashes, overwriteHashes = [], progressCallback = null } = {}) {
+	return withVaultMutation(() => copyVaultRecordsToCollectionBatchImpl({ collectionKey, hashes, overwriteHashes, progressCallback }))
+}
+
+async function copyVaultRecordsToCollectionBatchImpl({ collectionKey, hashes, overwriteHashes = [], progressCallback = null } = {}) {
+	const startedAt = performance.now()
+	if ( typeof collectionKey !== 'string' || collectionKey === '' ) { throw new Error('No collection was selected.') }
+	if ( !Array.isArray(hashes) || hashes.length === 0 ) { throw new Error('No Vault ZIPs were selected.') }
+
+	const cleanHashes = uniqueCleanArray(hashes)
+	const overwriteHashSet = new Set(uniqueCleanArray(overwriteHashes))
+	const records = getStoredModLibraryRecords()
+	const collections = await getVaultCollections()
+	const selectedCollection = collections.find((collection) => collection.key === collectionKey)
+	if ( typeof selectedCollection === 'undefined' ) { throw new Error('The selected collection is no longer available.') }
+
+	const historyEntries = []
+	const results = []
+	let copiedSoFar = 0
+	const emitProgress = (fileName = '') => {
+		if ( typeof progressCallback !== 'function' ) { return }
+		const current = results.length
+		const total = cleanHashes.length
+		const value = total === 0 ? 0 : (current / total) * 100
+		progressCallback({
+			copied : copiedSoFar,
+			current,
+			fileName,
+			label : `Copying ${current} / ${total} selected Vault ZIP${total === 1 ? '' : 's'}...`,
+			total,
+			value,
+		})
+	}
+	emitProgress()
+	for ( const hash of cleanHashes ) {
+		try {
+			// eslint-disable-next-line no-await-in-loop -- File copies are serialized to avoid overlapping writes/backups in the same collection folder.
+			const result = await copyVaultRecordToCollection({
+				collectionKey,
+				deferFolderScan   : true,
+				deferLibraryUpdate : true,
+				hash,
+				historyEntries,
+				overwrite         : overwriteHashSet.has(hash),
+				recordsSnapshot   : records,
+				selectedCollection,
+			})
+			results.push({ hash, ...result })
+			if ( result.ok === true ) { copiedSoFar++ }
+			emitProgress(result.fileName ?? hash)
+		} catch (err) {
+			const record = records[hash]
+			results.push({
+				error    : err.message,
+				fileName : record?.fileName ?? hash,
+				hash,
+				ok       : false,
+			})
+			emitProgress(record?.fileName ?? hash)
+		}
+	}
+
+	if ( historyEntries.length !== 0 ) {
+		addCollectionHistoryEntries(historyEntries)
+	}
+	serveIPC.storeLibrary.set('records', records)
+	invalidateModLibrarySummary()
+
+	const copiedCount = results.filter((result) => result.ok === true).length
+	const scanResult = copiedCount === 0 ? { ok : true, skipped : true } : finishDeferredVaultCollectionCopyScan({ collectionKey, copiedCount })
+	logPerformanceDuration('Vault bulk copy backend', startedAt, `collection=${JSON.stringify(selectedCollection.name)} selected=${cleanHashes.length.toString()} copied=${copiedCount.toString()} history=${historyEntries.length.toString()}`)
+	return {
+		collectionName : selectedCollection.name,
+		copiedCount,
+		ok : results.every((result) => result.ok === true),
+		results,
+		scanResult,
+	}
+}
+
+function finishDeferredVaultCollectionCopyScan({ collectionKey = '', copiedCount = 0 } = {}) {
+	const startedAt = performance.now()
+	funcLib.general.toggleFolderDirty()
+	processModFolders(true)
+	logPerformanceDuration('Vault bulk copy deferred folder scan dispatch', startedAt, `collectionKey=${JSON.stringify(collectionKey)} copied=${copiedCount.toString()}`)
+	return { ok : true }
+}
+
 async function importCollectionsToVault(progressCallback = null, collectionKey = null) {
+	return withVaultMutation(async () => {
+		if ( serveIPC.isFoldersDirty ) {
+			progressCallback?.({
+				current : 0,
+				label : 'Collection changes are pending; rescanning all tracked folders before the Vault scan.',
+				stage : 'folderScan',
+				total : 1,
+				value : null,
+			})
+			await processModFoldersAndWait()
+			progressCallback?.({
+				current : 1,
+				label : 'Tracked folders refreshed; preparing the Vault import.',
+				stage : 'folderScan',
+				total : 1,
+				value : 100,
+			})
+		}
+		return importCollectionsToVaultImpl(progressCallback, collectionKey)
+	})
+}
+
+// eslint-disable-next-line complexity
+async function importCollectionsToVaultImpl(progressCallback = null, collectionKey = null) {
 	const importStartedAt = performance.now()
 	const stats = {
 		eligible : 0,
@@ -3703,6 +4723,7 @@ async function importCollectionsToVault(progressCallback = null, collectionKey =
 	let imported = 0
 	let skipped = 0
 	const errors = []
+	const report = []
 
 	let stepStartedAt = performance.now()
 	const originalRecords = getStoredModLibraryRecords()
@@ -3720,7 +4741,7 @@ async function importCollectionsToVault(progressCallback = null, collectionKey =
 		serveIPC.modCollect.mapCollectionToName(collectKey) ?? collectKey,
 	]))
 	const metadataContext = {
-		cachedModHubMetadata : serveIPC.storeLibrary.get('modHub', {}),
+		cachedModHubMetadata : getModHubMetadataSnapshot(),
 		collectionNames,
 		sourceSites : serveIPC.storeSites.store,
 	}
@@ -3775,6 +4796,8 @@ async function importCollectionsToVault(progressCallback = null, collectionKey =
 					incrementPerformanceStat(stats, `skip_${skipReason}`)
 					addPerformanceSample(stats, `skip_${skipReason}_samples`, modPath ?? modRecord?.fileDetail?.shortName ?? 'unknown')
 					skipped++
+					const skipLabels = { folder : 'Folder, not a ZIP file', missingFile : 'File not found on disk', missingPath : 'No file path recorded', nonZip : 'Not a ZIP file' }
+					report.push({ collection : collectionNames.get(collectKey) ?? collectKey, detail : skipLabels[skipReason], file : modRecord?.fileDetail?.shortName ?? modPath ?? 'Unknown file', outcome : 'Skipped' })
 					continue
 				}
 				addPerformanceStat(stats, 'eligibilityMS', performance.now() - stepStartedAt)
@@ -3791,6 +4814,7 @@ async function importCollectionsToVault(progressCallback = null, collectionKey =
 				)
 				if ( incrementalHandled ) {
 					imported++
+					report.push({ collection : collectionName, detail : 'ZIP checked and processed by the Vault scan.', file : modRecord?.fileDetail?.shortName ?? modPath, outcome : 'Scanned into Vault' })
 					continue
 				}
 
@@ -3816,11 +4840,14 @@ async function importCollectionsToVault(progressCallback = null, collectionKey =
 					sourceHashCache,
 				})
 				imported++
+				report.push({ collection : collectionName, detail : 'ZIP checked and processed by the Vault scan.', file : modRecord?.fileDetail?.shortName ?? modPath, outcome : 'Scanned into Vault' })
 			} catch (err) {
-				errors.push({
-					file  : modRecord?.fileDetail?.shortName ?? modRecord?.fileDetail?.fullPath ?? 'unknown',
+				const error = {
 					error : err.message,
-				})
+					file  : modRecord?.fileDetail?.shortName ?? modRecord?.fileDetail?.fullPath ?? 'unknown',
+				}
+				errors.push(error)
+				report.push({ collection : collectionNames.get(collectKey) ?? collectKey, detail : error.error, file : error.file, outcome : 'Error' })
 			} finally {
 				sendProgress()
 			}
@@ -3916,6 +4943,7 @@ async function importCollectionsToVault(progressCallback = null, collectionKey =
 		errors,
 		imported,
 		ok : errors.length === 0,
+		report,
 		scanned,
 		skipped,
 		skipReasons,
@@ -3923,8 +4951,42 @@ async function importCollectionsToVault(progressCallback = null, collectionKey =
 	}
 }
 
+async function importSingleModToVault(modID) {
+	return withVaultMutation(() => importSingleModToVaultImpl(modID))
+}
+
+async function importSingleModToVaultImpl(modID) {
+	const modRecord = serveIPC.modCollect.modColUUIDToRecord(modID)
+	const collectKey = modID.split('--')[0]
+	const collectionName = serveIPC.modCollect.mapCollectionToName(collectKey) ?? collectKey
+	const modPath = modRecord?.fileDetail?.fullPath
+	if ( typeof modPath !== 'string' || modPath === '' ) { throw new Error('This mod does not have a file path.') }
+	if ( modRecord.fileDetail.isFolder ) { throw new Error('Only ZIP mods can be scanned into the Vault.') }
+	if ( !modPath.toLowerCase().endsWith('.zip') ) { throw new Error('Only ZIP mods can be scanned into the Vault.') }
+	if ( !fs.existsSync(modPath) ) { throw new Error('The mod ZIP could not be found on disk.') }
+
+	const [, includeDetail] = await serveIPC.modCollect.detailMod(modRecord.colUUID)
+	const metadata = collectionModVaultMetadata(modRecord, collectKey, {
+		cachedModHubMetadata : getModHubMetadataSnapshot(),
+		collectionNames : new Map([[collectKey, collectionName]]),
+		includeDetail,
+		sourceSites : serveIPC.storeSites.store,
+	})
+	const libraryRecord = await registerModLibraryFile(modPath, metadata)
+	return {
+		collectionName,
+		fileName : libraryRecord.fileName,
+		modName  : metadata.modName || modRecord.fileDetail.shortName,
+		ok       : true,
+	}
+}
+
+async function refreshVaultModHubMetadata(progressCallback = null, shouldCancel = () => false) {
+	return withVaultMutation(() => refreshVaultModHubMetadataImpl(progressCallback, shouldCancel))
+}
+
 // eslint-disable-next-line complexity
-async function refreshVaultModHubMetadata(progressCallback = null) {
+async function refreshVaultModHubMetadataImpl(progressCallback = null, shouldCancel = () => false) {
 	const records = getStoredModLibraryRecords()
 	for ( const [hash, record] of Object.entries(records) ) {
 		const modHubState = modHubStateForLibraryRecord(record)
@@ -3950,6 +5012,7 @@ async function refreshVaultModHubMetadata(progressCallback = null) {
 	sendProgress()
 
 	for ( const modHubID of modHubIDs ) {
+		if ( shouldCancel() ) { break }
 		// Read ModHub pages sequentially to avoid hammering the service.
 		// eslint-disable-next-line no-await-in-loop
 		const metadata = await fetchModHubMetadata(modHubID, { force : true })
@@ -3964,21 +5027,27 @@ async function refreshVaultModHubMetadata(progressCallback = null) {
 		}
 		sendProgress()
 	}
+	const cancelled = shouldCancel() && checked < modHubIDs.length
+	if ( cancelled && checked < modHubIDs.length && typeof progressCallback === 'function' ) {
+		progressCallback({ current : checked, label : 'Cancellation requested; saving results already received', total : modHubIDs.length, value : (checked / Math.max(modHubIDs.length, 1)) * 100 })
+	}
 
 	for ( const [hash, record] of Object.entries(records) ) {
 		const categories = []
 		const categoryPaths = []
 		const authors = [...(record.authors ?? [])]
 		const releasedDates = [...(record.modHubReleasedDates ?? [])]
+		const screenshots = [...(record.modHubScreenshots ?? [])]
 		const versions = [...(record.modHubVersions ?? [])]
 		for ( const modHubID of record.modHubIDs ?? [] ) {
 			const metadata = getCachedModHubMetadata(modHubID)
 			if ( typeof metadata?.category === 'string' && metadata.category !== '' ) {
 				categories.push(metadata.category)
-				categoryPaths.push(...(metadata.categoryPath ?? [metadata.category]))
+				categoryPaths.push((metadata.categoryPath ?? [metadata.category]).join(' > '))
 			}
 			if ( typeof metadata?.author === 'string' && metadata.author !== '' ) { authors.push(metadata.author) }
 			if ( typeof metadata?.released === 'string' && metadata.released !== '' ) { releasedDates.push(metadata.released) }
+			screenshots.push(...(metadata?.screenshots ?? []))
 			if ( typeof metadata?.version === 'string' && metadata.version !== '' ) { versions.push(metadata.version) }
 			const catalogueVersion = serveIPC.modCollect.modHubVersionModHubId(modHubID)
 			if ( !modHubPageUnavailable(metadata) && typeof catalogueVersion === 'string' && catalogueVersion !== '' ) { versions.push(catalogueVersion) }
@@ -3988,6 +5057,7 @@ async function refreshVaultModHubMetadata(progressCallback = null) {
 			modHubCategories    : uniqueCleanArray(categories),
 			modHubCategoryPaths : uniqueCleanArray(categoryPaths),
 			modHubReleasedDates : uniqueCleanArray(releasedDates),
+			modHubScreenshots   : mergeModHubScreenshots([screenshots]),
 			modHubVersions      : uniqueCleanArray(versions),
 			authors             : uniqueCleanArray(authors),
 			updatedAt           : new Date().toISOString(),
@@ -3997,15 +5067,17 @@ async function refreshVaultModHubMetadata(progressCallback = null) {
 	invalidateModLibrarySummary()
 
 	return {
+		cancelled,
 		errors,
 		ok : errors.length === 0,
 		refreshed,
-		scanned : modHubIDs.length,
+		scanned : checked,
 		summary : getModLibrarySummary(),
+		total : modHubIDs.length,
 	}
 }
 
-async function backupModToLibrary(filePath, metadata = {}) {
+async function backupModToLibrary(filePath, metadata = {}, options = {}) {
 	if ( !fs.existsSync(filePath) ) {
 		return {
 			backupHash : null,
@@ -4022,7 +5094,7 @@ async function backupModToLibrary(filePath, metadata = {}) {
 		source         : metadata.source ?? 'Collection',
 		sourceURL      : metadata.sourceURL ?? null,
 		version        : metadata.version,
-	})
+	}, null, options)
 
 	return {
 		backupHash : libraryRecord.hash,
@@ -4032,6 +5104,10 @@ async function backupModToLibrary(filePath, metadata = {}) {
 }
 
 async function downloadGitHubZipToPath(download, filePath) {
+	return measureModUpdatePhase('downloadMS', () => downloadModZipToPath(download, filePath))
+}
+
+async function downloadModZipToPath(download, filePath) {
 	if ( typeof download?.url !== 'string' || typeof download?.fileName !== 'string' ) {
 		throw new Error('Invalid download candidate')
 	}
@@ -4078,8 +5154,16 @@ async function downloadGitHubZipToPath(download, filePath) {
 	}
 }
 
+function validateModZipIntegrity(filePath, options = {}) {
+	const startedAt = performance.now()
+	try { return validateModZipContents(filePath, options) } finally {
+		addPerformanceStat(modUpdateDiagnostics.getStore(), 'validationMS', performance.now() - startedAt)
+		incrementPerformanceStat(modUpdateDiagnostics.getStore(), 'validationCalls')
+	}
+}
+
 // eslint-disable-next-line complexity
-function validateModZipIntegrity(filePath, { expectedVersion = null, label = 'Mod ZIP' } = {}) {
+function validateModZipContents(filePath, { expectedVersion = null, label = 'Mod ZIP', includeParsed = false } = {}) {
 	if ( typeof filePath !== 'string' || !fs.existsSync(filePath) ) {
 		throw new Error(`${label} could not be found.`)
 	}
@@ -4111,6 +5195,7 @@ function validateModZipIntegrity(filePath, { expectedVersion = null, label = 'Mo
 		ok       : true,
 		size     : fileStats.size,
 		version  : downloadedVersion,
+		...(includeParsed ? { parsedMod } : {}),
 	}
 }
 
@@ -4120,8 +5205,12 @@ function getCollectionModRecord(collectionKey, modName) {
 	return Object.values(collection.mods).find((mod) => mod?.fileDetail?.shortName === modName) ?? null
 }
 
+async function downloadUpdateToVault(download, options = {}) {
+	return withVaultMutation(() => measureModUpdate('vault', download, () => storeDownloadedVaultUpdate(download, options)))
+}
+
 // eslint-disable-next-line complexity
-async function downloadUpdateToVault(download) {
+async function storeDownloadedVaultUpdate(download, options = {}) {
 	if (
 		typeof download?.fileName !== 'string' ||
 		typeof download?.modName !== 'string' ||
@@ -4135,11 +5224,16 @@ async function downloadUpdateToVault(download) {
 	const requestedModName = normalizeVaultModName(download.modName)
 	const tempFolder = path.join(app.getPath('temp'), 'fsg-mod-assistant-vault-updates')
 	const tempPath = path.join(tempFolder, `${Date.now()}-${assetName}`)
+	const registerOptions = {
+		deferInvalidate : options.deferInvalidate === true,
+		deferStore      : options.deferStore === true,
+		records         : typeof options.records === 'object' && options.records !== null ? options.records : undefined,
+	}
 	let cachedLibrary = findCachedModLibraryFile({
 		modName : requestedModName || download.modName,
 		sourceURL : download.sourceURL ?? null,
 		version : download.version,
-	})
+	}, registerOptions.records ?? null)
 
 	try {
 		if ( cachedLibrary !== null ) {
@@ -4154,12 +5248,13 @@ async function downloadUpdateToVault(download) {
 					gameVersion    : download.gameVersion ?? null,
 					modHubID       : download.modHubID ?? null,
 					modHubReleased : download.modHubReleased ?? null,
+					modHubScreenshots : download.modHubScreenshots ?? [],
 					modHubVersion  : download.sourceType === 'modhub' ? download.version : null,
 					modName        : requestedModName || normalizeVaultModName(integrity.modName) || download.modName,
 					source         : sourceName,
 					sourceURL      : download.sourceURL ?? download.url,
 					version        : integrity.version ?? download.version,
-				})
+				}, null, registerOptions)
 				return {
 					fileName : record.fileName ?? cachedLibrary.fileName ?? assetName,
 					hash     : record.hash ?? cachedLibrary.hash,
@@ -4191,12 +5286,13 @@ async function downloadUpdateToVault(download) {
 			gameVersion    : download.gameVersion ?? null,
 			modHubID       : download.modHubID ?? null,
 			modHubReleased : download.modHubReleased ?? null,
+			modHubScreenshots : download.modHubScreenshots ?? [],
 			modHubVersion  : download.sourceType === 'modhub' ? download.version : null,
 			modName        : canonicalModName || download.modName,
 			source         : sourceName,
 			sourceURL      : download.sourceURL ?? download.url,
 			version        : integrity.version ?? download.version,
-		})
+		}, null, registerOptions)
 		return {
 			fileName : record.fileName ?? canonicalFileName,
 			hash     : record.hash,
@@ -4210,8 +5306,12 @@ async function downloadUpdateToVault(download) {
 	}
 }
 
+async function downloadToVaultAndApplyUpdate(download) {
+	return withVaultMutation(() => measureModUpdate('collection-vault-first', download, () => applyVaultFirstCollectionUpdate(download)))
+}
+
 // eslint-disable-next-line complexity
-async function downloadAndApplyUpdate(download) {
+async function applyVaultFirstCollectionUpdate(download) {
 	if (
 		typeof download?.collectionKey !== 'string' ||
 		typeof download?.fileName !== 'string' ||
@@ -4226,80 +5326,65 @@ async function downloadAndApplyUpdate(download) {
 	if ( modRecord.fileDetail.isFolder ) { throw new Error(`Folder mods cannot be replaced yet: ${download.modName}`) }
 
 	const collectionName = serveIPC.modCollect.mapCollectionToName(download.collectionKey) ?? download.collectionName ?? download.collectionKey
-	const collectionFolder = serveIPC.modCollect.mapCollectionToFolder(download.collectionKey)
-	const targetPath = path.join(collectionFolder, path.basename(modRecord.fileDetail.fullPath))
-	const tempFolder = path.join(app.getPath('temp'), 'fsg-mod-assistant-update-downloads', safeDownloadFolderName(collectionName))
-	const tempPath = path.join(tempFolder, `${Date.now()}-${safeDownloadFileName(download.fileName)}`)
-	const sourceName = updateSourceTypeLabel(download.sourceType)
+	const targetPath = path.join(serveIPC.modCollect.mapCollectionToFolder(download.collectionKey), path.basename(modRecord.fileDetail.fullPath))
+	const records = getStoredModLibraryRecords()
+	const deferredRegisterOptions = {
+		deferInvalidate : true,
+		deferStore      : true,
+		records,
+	}
+	const vaultResult = await measureModUpdatePhase('vaultStoreMS', () => downloadUpdateToVault(download, deferredRegisterOptions))
+	if ( typeof vaultResult?.hash !== 'string' || vaultResult.hash === '' ) {
+		throw new Error('The update was not stored in the Vault.')
+	}
 
-	try {
-		let cachedLibrary = findCachedModLibraryFile({
-			modName   : download.modName,
-			sourceURL : download.sourceURL ?? null,
-			version   : download.version,
-		})
-		if ( cachedLibrary !== null ) {
-			try {
-				validateModZipIntegrity(cachedLibrary.filePath, {
-					expectedVersion : download.version,
-					label           : `${sourceName} cached ZIP`,
-				})
-			} catch {
-				cachedLibrary = null
-			}
-		}
-		let downloadLibrary = cachedLibrary
-		if ( downloadLibrary === null ) {
-			await downloadGitHubZipToPath(download, tempPath)
-			const integrity = validateModZipIntegrity(tempPath, {
-				expectedVersion : download.version,
-				label           : `${sourceName} download`,
-			})
-			downloadLibrary = await registerModLibraryFile(tempPath, {
-				collectionName,
-				fileName  : download.fileName,
-				author    : integrity.author,
-				modHubID  : download.modHubID ?? null,
-				modHubVersion : download.sourceType === 'modhub' ? download.version : null,
-				modName   : download.modName,
-				source    : sourceName,
-				sourceURL : download.sourceURL ?? null,
-				version   : download.version,
-			})
-		}
-		const sourceIntegrity = validateModZipIntegrity(downloadLibrary.libraryPath ?? downloadLibrary.filePath, {
-			expectedVersion : download.version,
-			label           : `${sourceName} update ZIP`,
-		})
-		const backupResult = await backupModToLibrary(targetPath, {
-			collectionName,
-			fileName  : path.basename(targetPath),
-			author    : modRecord.modDesc.author,
-			modName   : download.modName,
-			source    : 'Collection',
-			sourceURL : download.sourceURL ?? null,
-			version   : modRecord.modDesc.version,
-		})
-		await fsPromise.copyFile(downloadLibrary.libraryPath ?? downloadLibrary.filePath, targetPath)
-		const targetIntegrity = validateModZipIntegrity(targetPath, {
-			expectedVersion : sourceIntegrity.version,
-			label           : 'Updated collection ZIP',
-		})
+	const vaultRecord = records[vaultResult.hash]
+	if ( typeof vaultRecord === 'undefined' ) { throw new Error('Stored Vault update record could not be found.') }
+	if ( typeof vaultRecord.filePath !== 'string' || !fs.existsSync(vaultRecord.filePath) ) { throw new Error('Stored Vault update ZIP could not be found on disk.') }
 
-		return {
-			backupHash : backupResult.backupHash,
-			backupPath : backupResult.backupPath,
-			collectionName,
-			currentHash : downloadLibrary.hash,
-			currentLibraryPath : downloadLibrary.libraryPath ?? downloadLibrary.filePath,
-			integrityVersion : targetIntegrity.version,
-			previousVersion : modRecord.modDesc.version,
-			targetPath,
-			tempPath,
-			usedCache : cachedLibrary !== null,
-		}
-	} finally {
-		await fsPromise.rm(tempPath, { force : true }).catch(() => {})
+	const sourceIntegrity = validateModZipIntegrity(vaultRecord.filePath, {
+		expectedVersion : download.version,
+		label           : 'Vault update ZIP',
+	})
+	const backupResult = await measureModUpdatePhase('backupMS', () => backupModToLibrary(targetPath, {
+		collectionName,
+		fileName  : path.basename(targetPath),
+		author    : modRecord.modDesc.author,
+		modName   : download.modName,
+		source    : 'Collection',
+		sourceURL : download.sourceURL ?? null,
+		version   : modRecord.modDesc.version,
+	}, deferredRegisterOptions))
+	await measureModUpdatePhase('installCopyMS', () => fsPromise.copyFile(vaultRecord.filePath, targetPath))
+	const targetIntegrity = validateModZipIntegrity(targetPath, {
+		expectedVersion : sourceIntegrity.version,
+		label           : 'Updated collection ZIP',
+	})
+
+	// Vault mutations are serialized, so this batched records object is still current here.
+	// eslint-disable-next-line require-atomic-updates
+	records[vaultResult.hash] = {
+		...vaultRecord,
+		collections : uniqueCleanArray([...(vaultRecord.collections ?? []), collectionName]),
+		updatedAt   : new Date().toISOString(),
+	}
+	await measureModUpdatePhase('finalRecordStoreMS', () => serveIPC.storeLibrary.set('records', records))
+	await measureModUpdatePhase('finalInvalidateMS', () => invalidateModLibrarySummary({ deferDiskCleanup : true }))
+
+	return {
+		backupHash : backupResult.backupHash,
+		backupPath : backupResult.backupPath,
+		collectionName,
+		currentHash : vaultResult.hash,
+		currentLibraryPath : vaultRecord.filePath,
+		fileName : path.basename(targetPath),
+		integrityVersion : targetIntegrity.version,
+		previousVersion : modRecord.modDesc.version,
+		replacedExisting : true,
+		sourceLabel : updateSourceTypeLabel(download.sourceType),
+		targetPath,
+		vaultFileName : vaultRecord.fileName ?? vaultResult.fileName ?? download.fileName,
+		vaultReused : vaultResult.reused === true,
 	}
 }
 
@@ -4347,6 +5432,7 @@ async function installManifestMod(collectionKey, download) {
 				fileName       : assetName,
 				author         : integrity.author,
 				modHubID       : download.modHubID ?? null,
+				modHubScreenshots : download.modHubScreenshots ?? [],
 				modHubVersion  : download.sourceType === 'modhub' ? download.remoteVersion : null,
 				modName        : integrity.modName,
 				source         : sourceName,
@@ -4574,9 +5660,8 @@ function processModFoldersAndWait() {
 }
 
 // eslint-disable-next-line complexity
-function addCollectionHistoryEntry(entry) {
-	const historyEntries = serveIPC.storeHistory.get('entries', [])
-	const cleanEntry = {
+function cleanCollectionHistoryEntry(entry) {
+	return {
 		action           : entry.action ?? 'unknown',
 		backupHash       : entry.backupHash ?? null,
 		backupPath       : entry.backupPath ?? null,
@@ -4600,7 +5685,19 @@ function addCollectionHistoryEntry(entry) {
 		targetPath       : entry.targetPath ?? null,
 		timestamp        : new Date().toISOString(),
 	}
+}
 
+function addCollectionHistoryEntries(entries) {
+	const cleanEntries = entries.map((entry) => cleanCollectionHistoryEntry(entry))
+	if ( cleanEntries.length === 0 ) { return }
+	const historyEntries = serveIPC.storeHistory.get('entries', [])
+	serveIPC.storeHistory.set('entries', [...cleanEntries, ...historyEntries].slice(0, 1000))
+	invalidateModLibrarySummary()
+}
+
+function addCollectionHistoryEntry(entry) {
+	const historyEntries = serveIPC.storeHistory.get('entries', [])
+	const cleanEntry = cleanCollectionHistoryEntry(entry)
 	historyEntries.unshift(cleanEntry)
 	serveIPC.storeHistory.set('entries', historyEntries.slice(0, 1000))
 	invalidateModLibrarySummary()
@@ -4701,6 +5798,419 @@ function updateSourceTypeLabel(sourceType) {
 const COLLECTION_MANIFEST_SCHEMA = 'fsg-mod-assistant.collection'
 const COLLECTION_MANIFEST_VERSION = 1
 const COLLECTION_SHARE_PREFIX = 'fsgma://collection/v1/'
+const COLLECTION_SHARE_PREFIX_V2 = 'fsgma://collection/v2/'
+const VAULT_RECOVERY_MANIFEST_SCHEMA = 'fsg-mod-assistant.vault-recovery'
+const VAULT_RECOVERY_MANIFEST_VERSION = 1
+
+function addVaultRecoverySource(sources, source) {
+	if ( typeof source?.url !== 'string' || source.url.trim() === '' ) { return }
+	const url = source.url.trim()
+	if ( sources.some((entry) => entry.url === url) ) { return }
+	sources.push({
+		...source,
+		type : typeof source.type === 'string' && source.type !== '' ? source.type : getUpdateSourceInfo(url).type,
+		url,
+	})
+}
+
+function vaultRecoverySources(record, cachedModHubMetadata = null) {
+	const sources = []
+	const sourceURL = typeof record.sourceURL === 'string' ? record.sourceURL.trim() : ''
+	if ( sourceURL !== '' ) {
+		addVaultRecoverySource(sources, {
+			type : getUpdateSourceInfo(sourceURL).type,
+			url  : sourceURL,
+		})
+	}
+
+	for ( const modHubID of safeModArray(record.modHubIDs) ) {
+		const metadata = getCachedModHubMetadata(modHubID, cachedModHubMetadata)
+		addVaultRecoverySource(sources, {
+			downloadURL : typeof metadata?.downloadURL === 'string' ? metadata.downloadURL : null,
+			id          : modHubID,
+			type        : 'modhub',
+			url         : funcLib.general.doModHub(modHubID),
+		})
+		if ( typeof metadata?.downloadURL === 'string' && metadata.downloadURL !== '' ) {
+			addVaultRecoverySource(sources, {
+				id   : modHubID,
+				type : 'modhub-download',
+				url  : metadata.downloadURL,
+			})
+		}
+	}
+
+	return sources
+}
+
+function createVaultRecoveryManifest() {
+	const records = getStoredModLibraryRecords()
+	const cachedModHubMetadata = getModHubMetadataSnapshot()
+	const mods = Object.values(records)
+		.map((record) => {
+			const sources = vaultRecoverySources(record, cachedModHubMetadata)
+			return {
+				authors      : safeModArray(record.authors),
+				collections  : safeModArray(record.collections),
+				fileName     : record.fileName ?? path.basename(record.filePath ?? ''),
+				gameVersions : Array.isArray(record.gameVersions) ? record.gameVersions : [],
+				hash         : record.hash ?? null,
+				modHubIDs    : safeModArray(record.modHubIDs),
+				names        : normalizedVaultModNames(Array.isArray(record.modNames) && record.modNames.length !== 0 ? record.modNames : record.fileName),
+				size         : Number.isFinite(record.size) ? record.size : 0,
+				sources,
+				storedFilePath : record.filePath ?? null,
+				updatedAt    : record.updatedAt ?? null,
+				versions     : safeModArray(record.versions),
+			}
+		})
+		.toSorted((left, right) => (left.names[0] ?? left.fileName).localeCompare(right.names[0] ?? right.fileName))
+
+	return {
+		exportedAt : new Date().toISOString(),
+		modCount  : mods.length,
+		mods,
+		schema    : VAULT_RECOVERY_MANIFEST_SCHEMA,
+		sourceCoverage : {
+			modHub : mods.filter((mod) => mod.sources.some((source) => source.type === 'modhub')).length,
+			other : mods.filter((mod) => mod.sources.some((source) => source.type !== 'modhub' && source.type !== 'modhub-download')).length,
+			withAnySource : mods.filter((mod) => mod.sources.length !== 0).length,
+			withoutSource : mods.filter((mod) => mod.sources.length === 0).length,
+		},
+		vaultFolder : modLibraryFolder(),
+		version     : VAULT_RECOVERY_MANIFEST_VERSION,
+	}
+}
+
+function vaultRecoveryManifestDefaultPath() {
+	const stamp = new Date().toISOString().slice(0, 10)
+	return path.join(serveIPC.storeSet.get('vaultModManifestExportFolder', modLibraryFolder()), `vault-mod-manifest-${stamp}.json`)
+}
+
+async function exportVaultRecoveryManifest(event) {
+	const manifest = createVaultRecoveryManifest()
+	const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender), {
+		defaultPath : vaultRecoveryManifestDefaultPath(),
+		filters : [
+			{ extensions : ['json'], name : 'Mod Manifest' },
+			{ extensions : ['*'], name : 'All files' },
+		],
+		title : 'Export Mod Manifest',
+	})
+	if ( result.canceled || typeof result.filePath !== 'string' ) {
+		return { cancelled : true, ok : true }
+	}
+	const filePath = result.filePath
+	await fsPromise.mkdir(path.dirname(filePath), { recursive : true })
+	await fsPromise.writeFile(filePath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+	serveIPC.storeSet.set('vaultModManifestExportFolder', path.dirname(filePath))
+	return {
+		filePath,
+		modCount : manifest.modCount,
+		ok       : true,
+		sourceCoverage : manifest.sourceCoverage,
+	}
+}
+
+const VAULT_ZIP_BACKUP_SCHEMA = 'fsg-mod-assistant.vault-zip-backup'
+const VAULT_ZIP_BACKUP_VERSION = 1
+
+function vaultBackupSourceURL(record = {}) {
+	if ( typeof record.sourceURL === 'string' && record.sourceURL.trim() !== '' ) { return record.sourceURL.trim() }
+	for ( const modName of normalizedVaultModNames(record.modNames ?? record.fileName) ) {
+		const sourceURL = serveIPC.storeSites.get(modName, '')
+		if ( typeof sourceURL === 'string' && sourceURL.trim() !== '' ) { return sourceURL.trim() }
+	}
+	return ''
+}
+
+function hasAutomaticVaultUpdateSource(record = {}) {
+	if ( safeModArray(record.modHubIDs).length !== 0 ) { return true }
+	const sourceURL = vaultBackupSourceURL(record)
+	return sourceURL !== '' && getUpdateSourceInfo(sourceURL).canAutoDownload === true
+}
+
+function safeVaultBackupFileName(value) {
+	const originalName = String(value ?? 'mod.zip').split(/[\\/]/u).at(-1) ?? 'mod.zip'
+	let safeName = [...originalName].map((character) => {
+		const codePoint = character.codePointAt(0)
+		return /[<>:"/\\|?*]/u.test(character) || (codePoint !== undefined && codePoint < 32) ? '_' : character
+	}).join('').replace(/[. ]+$/u, '').trim()
+	if ( safeName === '' || safeName === '.' || safeName === '..' ) { safeName = 'mod.zip' }
+	if ( /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(safeName) ) { safeName = `_${safeName}` }
+	const zipBaseName = safeName.toLocaleLowerCase().endsWith('.zip') ? safeName.slice(0, -4) : safeName
+	return `${zipBaseName.slice(0, 176)}.zip`
+}
+
+function sendVaultZipBackupProgress(event, progress) {
+	if ( !event.sender.isDestroyed() ) { event.sender.send('vault:progress', { operation : 'vaultZipBackup', ...progress }) }
+}
+
+function sendVaultUpdateTaskProgress(event, progress) {
+	if ( !event.sender.isDestroyed() ) { event.sender.send('vault:updateTaskProgress', progress) }
+}
+
+function vaultZipBackupRecord(hash, record, relativePath, size, backupMtimeMs) {
+	return {
+		authors       : safeModArray(record.authors),
+		backupMtimeMs,
+		fileName      : safeVaultBackupFileName(record.fileName),
+		gameVersions  : Array.isArray(record.gameVersions) ? record.gameVersions : [],
+		hash,
+		modNames      : normalizedVaultModNames(record.modNames ?? record.fileName),
+		relativePath,
+		size,
+		sourceURL     : vaultBackupSourceURL(record),
+		verifiedAt    : new Date().toISOString(),
+		versions      : safeModArray(record.versions),
+	}
+}
+
+async function copyVaultBackupArchive(sourcePath, targetPath, expectedHash, onBytes = null) {
+	const hash = crypto.createHash('sha256')
+	let copiedBytes = 0
+	const hashAndMeasure = new Transform({
+		transform(chunk, _encoding, callback) {
+			hash.update(chunk)
+			copiedBytes += chunk.length
+			onBytes?.(copiedBytes)
+			callback(null, chunk)
+		},
+	})
+	await pipeline(
+		fs.createReadStream(sourcePath),
+		hashAndMeasure,
+		fs.createWriteStream(targetPath, { flags : 'wx' })
+	)
+	const actualHash = hash.digest('hex')
+	if ( actualHash !== expectedHash ) {
+		throw new Error(`Copied file hash mismatch: expected ${expectedHash}, received ${actualHash}.`)
+	}
+	return { copiedBytes, hash : actualHash }
+}
+
+async function inspectVaultZipBackupCandidate(storedHash, record) {
+	if ( hasAutomaticVaultUpdateSource(record) ) { return { candidate : null, skipped : null } }
+	const hash = storedHash.toLocaleLowerCase()
+	if ( !/^[a-f\d]{64}$/u.test(hash) ) { return { candidate : null, skipped : { fileName : record.fileName ?? storedHash, reason : 'Invalid Vault hash.' } } }
+	const sourcePath = record.filePath
+	if ( typeof sourcePath !== 'string' || !fs.existsSync(sourcePath) ) { return { candidate : null, skipped : { fileName : record.fileName ?? storedHash, reason : 'Vault ZIP is missing.' } } }
+	const sourceStat = await fsPromise.stat(sourcePath)
+	if ( !sourceStat.isFile() ) { return { candidate : null, skipped : { fileName : record.fileName ?? storedHash, reason : 'Vault path is not a file.' } } }
+	return { candidate : { hash, record, size : sourceStat.size, sourcePath }, skipped : null }
+}
+
+function createVaultZipBackupProgress(event, candidates, totalBytes) {
+	let completedBytes = 0
+	let lastProgressAt = 0
+	return {
+		addCompletedBytes : (size) => { completedBytes += size },
+		emit(index, item = null, currentBytes = 0, force = false) {
+			const now = Date.now()
+			if ( !force && now - lastProgressAt < 250 ) { return }
+			lastProgressAt = now
+			const totalFiles = candidates.length
+			const percent = totalBytes > 0 ? ((completedBytes + currentBytes) / totalBytes) * 100 : (totalFiles === 0 ? 100 : (index / totalFiles) * 100)
+			const fileLabel = item === null ? '' : `: ${safeVaultBackupFileName(item.record.fileName)}`
+			sendVaultZipBackupProgress(event, {
+				current : index,
+				label   : `Backing up unsupported-source ZIPs ${Math.min(index + 1, totalFiles)} of ${totalFiles}${fileLabel}`,
+				total   : totalFiles,
+				value   : Math.max(0, Math.min(100, percent)),
+			})
+		},
+	}
+}
+
+async function isVaultZipBackupTargetVerified(targetPath, prior, hash, size) {
+	if ( !fs.existsSync(targetPath) ) { return { verified : false, stat : null } }
+	const stat = await fsPromise.stat(targetPath)
+	const manifestMatches = stat.isFile() && prior?.hash === hash && prior.size === size && prior.backupMtimeMs === stat.mtimeMs
+	const verified = manifestMatches || (stat.isFile() && stat.size === size && await sha256File(targetPath) === hash)
+	return { verified, stat }
+}
+
+async function backupVaultZipCandidate(item, index, context) {
+	const { backupFolder, filesRoot, existingFiles, backupFiles, progress } = context
+	const { hash, record, size, sourcePath } = item
+	const relativePath = path.join('files', hash, safeVaultBackupFileName(record.fileName))
+	const targetPath = path.resolve(backupFolder, relativePath)
+	if ( sameFileSystemPath(targetPath, filesRoot) || !isPathInsideFolder(targetPath, filesRoot) ) {
+		progress.emit(index + 1, item, 0, true)
+		return { error : { fileName : record.fileName ?? hash, reason : 'Unsafe backup path in manifest.' }, status : 'failed' }
+	}
+	try {
+		await fsPromise.mkdir(path.dirname(targetPath), { recursive : true })
+		let target = await isVaultZipBackupTargetVerified(targetPath, existingFiles.get(hash), hash, size)
+		if ( target.verified ) {
+			progress.addCompletedBytes(size)
+			backupFiles.set(hash, vaultZipBackupRecord(hash, record, relativePath, size, target.stat.mtimeMs))
+			progress.emit(index + 1, item, 0, true)
+			return { status : 'existing' }
+		}
+		const temporaryPath = `${targetPath}.partial`
+		await fsPromise.rm(temporaryPath, { force : true })
+		const copyResult = await copyVaultBackupArchive(sourcePath, temporaryPath, hash, (currentBytes) => progress.emit(index, item, currentBytes))
+		if ( copyResult.copiedBytes !== size ) { throw new Error(`The copied size changed during backup (${copyResult.copiedBytes} of ${size} bytes).`) }
+		await fsPromise.rm(targetPath, { force : true })
+		await fsPromise.rename(temporaryPath, targetPath)
+		target = { stat : await fsPromise.stat(targetPath) }
+		backupFiles.set(hash, vaultZipBackupRecord(hash, record, relativePath, size, target.stat.mtimeMs))
+		progress.addCompletedBytes(size)
+		progress.emit(index + 1, item, 0, true)
+		return { status : 'copied' }
+	} catch (err) {
+		await fsPromise.rm(`${targetPath}.partial`, { force : true }).catch(() => {})
+		serveIPC.log.warning('mod-vault', `Vault ZIP backup failed for ${JSON.stringify(record.fileName ?? hash)}`, err.message)
+		progress.emit(index + 1, item, 0, true)
+		return { error : { fileName : record.fileName ?? hash, reason : err.message }, status : 'failed' }
+	}
+}
+
+async function readVaultZipBackupManifest(manifestPath) {
+	if ( !fs.existsSync(manifestPath) ) { return null }
+	const manifest = JSON.parse(await fsPromise.readFile(manifestPath))
+	if ( manifest?.schema !== VAULT_ZIP_BACKUP_SCHEMA || manifest?.version !== VAULT_ZIP_BACKUP_VERSION || !Array.isArray(manifest.files) ) {
+		throw new Error('The selected folder contains a different or damaged Vault backup manifest. Choose another folder or repair that backup first.')
+	}
+	return manifest
+}
+
+async function backupVaultModsWithoutAutomaticSourceImpl(event, backupFolder) {
+	const startedAt = performance.now()
+	if ( isPathInsideFolder(backupFolder, modLibraryFolder()) ) { throw new Error('Choose a backup folder outside the active Vault folder.') }
+	const manifestPath = path.join(backupFolder, 'vault-zip-backup.json')
+	const previousManifest = await readVaultZipBackupManifest(manifestPath)
+	const existingFiles = new Map((previousManifest?.files ?? []).filter((item) => typeof item?.hash === 'string').map((item) => [item.hash, item]))
+	const inspected = await Promise.all(Object.entries(getStoredModLibraryRecords()).map(([hash, record]) => inspectVaultZipBackupCandidate(hash, record)))
+	const skippedMissing = inspected.map((result) => result.skipped).filter(Boolean)
+	const candidates = inspected.map((result) => result.candidate).filter(Boolean)
+	const totalBytes = candidates.reduce((sum, item) => sum + item.size, 0)
+	const totalFiles = candidates.length
+	const filesRoot = path.join(backupFolder, 'files')
+	await fsPromise.mkdir(filesRoot, { recursive : true })
+	const progress = createVaultZipBackupProgress(event, candidates, totalBytes)
+	progress.emit(0, candidates[0] ?? null, 0, true)
+	const errors = [...skippedMissing]
+	const backupFiles = new Map(existingFiles)
+	let copied = 0
+	let alreadyPresent = 0
+	await candidates.reduce(async (previous, item, index) => {
+		await previous
+		const result = await backupVaultZipCandidate(item, index, { backupFiles, backupFolder, existingFiles, filesRoot, progress })
+		if ( result.status === 'copied' ) { copied++ }
+		if ( result.status === 'existing' ) { alreadyPresent++ }
+		if ( result.error ) { errors.push(result.error) }
+	}, Promise.resolve())
+
+	const manifest = {
+		createdAt : previousManifest?.createdAt ?? new Date().toISOString(),
+		files     : [...backupFiles.values()].toSorted((first, second) => first.fileName.localeCompare(second.fileName)),
+		schema    : VAULT_ZIP_BACKUP_SCHEMA,
+		scope     : 'Vault ZIP files without an automatic ModHub or GitHub update source; existing backup files are retained.',
+		updatedAt : new Date().toISOString(),
+		version   : VAULT_ZIP_BACKUP_VERSION,
+	}
+	const manifestTempPath = `${manifestPath}.partial`
+	await fsPromise.writeFile(manifestTempPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+	await fsPromise.rename(manifestTempPath, manifestPath)
+	progress.emit(totalFiles, null, 0, true)
+	serveIPC.log.info('performance', `Vault unsupported-source ZIP backup took ${(performance.now() - startedAt).toFixed(1)} ms candidates=${totalFiles} copied=${copied} existing=${alreadyPresent} errors=${errors.length} bytes=${totalBytes}`)
+	return {
+		alreadyPresent,
+		backupFolder,
+		copied,
+		errors,
+		manifestPath,
+		modCount : candidates.length + skippedMissing.length,
+		ok       : errors.length === 0,
+		totalFiles,
+		totalBytes,
+	}
+}
+
+async function backupVaultModsWithoutAutomaticSource(event) {
+	const dialogResult = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+		defaultPath : serveIPC.storeSet.get('vaultZipBackupFolder', app.getPath('documents')),
+		properties  : ['openDirectory', 'createDirectory'],
+		title       : 'Choose Vault ZIP backup folder',
+	})
+	if ( dialogResult.canceled || typeof dialogResult.filePaths[0] !== 'string' ) { return { cancelled : true, ok : true } }
+	const backupFolder = path.resolve(dialogResult.filePaths[0])
+	if ( isPathInsideFolder(backupFolder, modLibraryFolder()) ) {
+		throw new Error('Choose a backup folder outside the active Vault folder.')
+	}
+	serveIPC.storeSet.set('vaultZipBackupFolder', backupFolder)
+	return withVaultMutation(() => backupVaultModsWithoutAutomaticSourceImpl(event, backupFolder), true)
+}
+
+function vaultRecoveryManifestURLs(manifest) {
+	if ( manifest?.schema !== VAULT_RECOVERY_MANIFEST_SCHEMA || manifest?.version !== VAULT_RECOVERY_MANIFEST_VERSION ) {
+		throw new Error('This is not a supported FSG Mod Assistant Mod Manifest.')
+	}
+	if ( !Array.isArray(manifest.mods) ) { throw new Error('The Mod Manifest has no readable mod list.') }
+	if ( manifest.mods.length > 10000 ) { throw new Error('The Mod Manifest contains too many entries.') }
+
+	const urls = new Set()
+	let skipped = 0
+	for ( const mod of manifest.mods ) {
+		if ( !Array.isArray(mod?.sources) ) { skipped++; continue }
+		const supported = mod.sources
+			.map((source) => typeof source?.url === 'string' ? source.url.trim() : '')
+			.filter((url) => url !== '')
+			.find((url) => {
+				try {
+					require('./lib/vaultImportService').parseImportURL(url)
+					return true
+				} catch {
+					return false
+				}
+			})
+		if ( typeof supported === 'string' ) {
+			urls.add(supported)
+		} else {
+			skipped++
+		}
+	}
+	return { skipped, urls : [...urls] }
+}
+
+async function importVaultRecoveryManifest(event) {
+	if ( directVaultImports.busy ) { throw new Error('An import is already running.') }
+	const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+		defaultPath : serveIPC.storeSet.get('vaultModManifestImportFolder', modLibraryFolder()),
+		filters : [
+			{ extensions : ['json'], name : 'Mod Manifest' },
+			{ extensions : ['*'], name : 'All files' },
+		],
+		properties : ['openFile'],
+		title      : 'Import Mod Manifest',
+	})
+	if ( result.canceled ) { return null }
+	const filePath = result.filePaths[0]
+	serveIPC.storeSet.set('vaultModManifestImportFolder', path.dirname(filePath))
+	const manifest = JSON.parse(await fsPromise.readFile(filePath))
+	const { skipped, urls } = vaultRecoveryManifestURLs(manifest)
+	if ( urls.length === 0 ) {
+		throw new Error('The Mod Manifest was loaded, but no supported ModHub or GitHub source URLs were found. There is nothing this screen can automatically redownload.')
+	}
+	directImportProgress(event)({
+		completed : 0,
+		label     : `Loaded Mod Manifest with ${manifest.modCount ?? manifest.mods.length} Vault mod entries. Resolving ${urls.length} supported source URL${urls.length === 1 ? '' : 's'}...`,
+		total     : urls.length,
+	})
+	const review = await directVaultImports.resolve(event.sender.id, urls.join('\n'), directImportProgress(event), {
+		maxLinks    : 10000,
+		sourceLabel : 'Mod Manifest sources',
+	})
+	return {
+		...review,
+		filePath,
+		manifestCount : manifest.modCount ?? manifest.mods.length,
+		sourceCount   : urls.length,
+		skipped,
+	}
+}
 
 function collectionManifestSources(modRecord) {
 	const sources = []
@@ -4745,6 +6255,522 @@ function createCollectionManifest(collectionKey) {
 		schema  : COLLECTION_MANIFEST_SCHEMA,
 		version : COLLECTION_MANIFEST_VERSION,
 	}
+}
+
+const GOOGLE_DRIVE_CLIENT_ID_ENV = 'FSGMA_GOOGLE_DRIVE_CLIENT_ID'
+const GOOGLE_DRIVE_CLIENT_SECRET_ENV = 'FSGMA_GOOGLE_DRIVE_CLIENT_SECRET'
+const GOOGLE_DRIVE_DEVICE_CLIENT_SECRET_ENV = 'FSGMA_GOOGLE_DRIVE_DEVICE_CLIENT_SECRET'
+const GOOGLE_DRIVE_DEVICE_MAX_POLL_MS = 30 * 60 * 1000
+const GOOGLE_DRIVE_DESKTOP_AUTH_TIMEOUT_MS = 5 * 60 * 1000
+const GOOGLE_DRIVE_COLLECTION_FOLDER_NAME = 'FSG Mod Assistant Collection Links'
+
+function configuredGoogleClientID({ storeKey, envKey, buildInfoKey }) {
+	const storedClientID = serveIPC.storeDrive.get(storeKey, '')
+	if ( typeof storedClientID === 'string' && storedClientID.trim() !== '' ) { return storedClientID.trim() }
+	if ( typeof process.env[envKey] === 'string' && process.env[envKey].trim() !== '' ) {
+		return process.env[envKey].trim()
+	}
+	return String(appBuildInfo[buildInfoKey] ?? '').trim()
+}
+
+function configuredGoogleSecret({ storeKey, envKey, buildInfoKey }) {
+	const storedSecret = serveIPC.storeDrive.get(storeKey, '')
+	if ( typeof storedSecret === 'string' && storedSecret.trim() !== '' ) { return storedSecret.trim() }
+	if ( typeof process.env[envKey] === 'string' && process.env[envKey].trim() !== '' ) {
+		return process.env[envKey].trim()
+	}
+	if ( typeof buildInfoKey !== 'string' || buildInfoKey === '' ) { return '' }
+	return String(appBuildInfo[buildInfoKey] ?? '').trim()
+}
+
+function googleDriveClientID() {
+	return configuredGoogleClientID({
+		buildInfoKey : 'googleDriveClientID',
+		envKey       : GOOGLE_DRIVE_CLIENT_ID_ENV,
+		storeKey     : 'clientID',
+	})
+}
+
+function googleDriveClientSecret() {
+	return configuredGoogleSecret({
+		buildInfoKey : 'googleDriveClientSecret',
+		envKey       : GOOGLE_DRIVE_CLIENT_SECRET_ENV,
+		storeKey     : 'clientSecret',
+	})
+}
+
+function googleDriveDeviceClientID() {
+	return configuredGoogleClientID({
+		buildInfoKey : 'googleDriveDeviceClientID',
+		envKey       : 'FSGMA_GOOGLE_DRIVE_DEVICE_CLIENT_ID',
+		storeKey     : 'deviceClientID',
+	})
+}
+
+function googleDriveDeviceClientSecret() {
+	return configuredGoogleSecret({
+		buildInfoKey : null,
+		envKey       : GOOGLE_DRIVE_DEVICE_CLIENT_SECRET_ENV,
+		storeKey     : 'deviceClientSecret',
+	})
+}
+
+function googleDriveActiveClientID(tokens = null) {
+	if ( typeof tokens?.clientID === 'string' && tokens.clientID !== '' ) { return tokens.clientID }
+	return googleDriveClientID() || googleDriveDeviceClientID()
+}
+
+function googleDriveActiveClientSecret(tokens = null) {
+	if ( typeof tokens?.clientSecret === 'string' && tokens.clientSecret !== '' ) { return tokens.clientSecret }
+	return googleDriveClientSecret() || googleDriveDeviceClientSecret()
+}
+
+function googleDriveStatus() {
+	const clientID = googleDriveClientID()
+	const clientSecret = googleDriveClientSecret()
+	const deviceClientID = googleDriveDeviceClientID()
+	const deviceClientSecret = googleDriveDeviceClientSecret()
+	const tokens = serveIPC.storeDrive.get('tokens', null)
+	if ( clientID === '' && deviceClientID === '' && typeof tokens?.refreshToken !== 'string' ) {
+		return {
+			configured : false,
+			linked     : false,
+			message    : `Google Drive sharing needs a Desktop OAuth client ID. Set ${GOOGLE_DRIVE_CLIENT_ID_ENV} for development builds.`,
+			state      : 'not_configured',
+		}
+	}
+	if ( clientID !== '' && clientSecret === '' && typeof tokens?.refreshToken !== 'string' ) {
+		return {
+			configured : false,
+			linked     : false,
+			message    : `Google Drive sharing needs the Desktop OAuth client secret. Set ${GOOGLE_DRIVE_CLIENT_SECRET_ENV} for development builds.`,
+			state      : 'not_configured',
+		}
+	}
+	if ( clientID === '' && deviceClientID !== '' && deviceClientSecret === '' && typeof tokens?.refreshToken !== 'string' ) {
+		return {
+			configured : false,
+			linked     : false,
+			message    : `Google Drive device fallback needs ${GOOGLE_DRIVE_DEVICE_CLIENT_SECRET_ENV}.`,
+			state      : 'not_configured',
+		}
+	}
+	if ( typeof tokens?.refreshToken === 'string' && tokens.refreshToken !== '' ) {
+		const isExpired = Number.isFinite(tokens.expiresAt) && tokens.expiresAt <= Date.now() + 60000
+		const linkedMessage = 'Google Drive is linked. Copied links will be shortened and sent to your Google Drive as a sharing location. This is ONLY used for shortened link sharing.'
+		return {
+			configured : true,
+			expiresAt  : Number.isFinite(tokens.expiresAt) ? tokens.expiresAt : null,
+			linked     : true,
+			message    : linkedMessage,
+			state      : isExpired ? 'token_expired' : 'linked',
+		}
+	}
+	return {
+		configured : true,
+		linked     : false,
+		message    : 'Google Drive is ready to link.',
+		state      : 'not_linked',
+	}
+}
+
+function storeGoogleDriveTokens(
+	tokenPayload,
+	previousTokens = {},
+	clientID = googleDriveActiveClientID(previousTokens),
+	clientSecret = googleDriveActiveClientSecret(previousTokens)
+) {
+	const refreshToken = tokenPayload.refresh_token ?? previousTokens.refreshToken ?? null
+	if ( typeof tokenPayload.access_token !== 'string' || tokenPayload.access_token === '' ) {
+		throw new Error('Google did not return an access token.')
+	}
+	if ( typeof refreshToken !== 'string' || refreshToken === '' ) {
+		throw new Error('Google did not return a refresh token. Disconnect Google Drive and link it again.')
+	}
+	const expiresInMS = Number.isFinite(Number(tokenPayload.expires_in)) ? Number(tokenPayload.expires_in) * 1000 : 3600000
+	const tokens = {
+		accessToken  : tokenPayload.access_token,
+		clientID,
+		clientSecret,
+		expiresAt    : Date.now() + expiresInMS,
+		refreshToken,
+		tokenType    : tokenPayload.token_type ?? 'Bearer',
+	}
+	serveIPC.storeDrive.set('tokens', tokens)
+	return tokens
+}
+
+async function googleTokenRequest(body) {
+	const response = await fetch(GOOGLE_TOKEN_URL, {
+		body,
+		headers : { 'content-type' : 'application/x-www-form-urlencoded' },
+		method  : 'POST',
+	})
+	const text = await response.text()
+	let payload
+	try {
+		payload = JSON.parse(text)
+	} catch {
+		payload = { error_description : text }
+	}
+	if ( !response.ok ) {
+		throw new Error(payload.error_description ?? payload.error ?? `Google token request failed with HTTP ${response.status}`)
+	}
+	serveIPC.log.info('google-drive', `Google token request succeeded grant=${body.get('grant_type')}`)
+	return payload
+}
+
+async function googleDeviceCodeRequest(body) {
+	const response = await fetch(GOOGLE_DEVICE_CODE_URL, {
+		body,
+		headers : { 'content-type' : 'application/x-www-form-urlencoded' },
+		method  : 'POST',
+	})
+	const text = await response.text()
+	let payload
+	try {
+		payload = JSON.parse(text)
+	} catch {
+		payload = { error_description : text }
+	}
+	if ( !response.ok ) {
+		throw new Error(payload.error_description ?? payload.error ?? `Google device-code request failed with HTTP ${response.status}`)
+	}
+	return payload
+}
+
+async function googleDeviceTokenPoll(body) {
+	const response = await fetch(GOOGLE_TOKEN_URL, {
+		body,
+		headers : { 'content-type' : 'application/x-www-form-urlencoded' },
+		method  : 'POST',
+	})
+	const text = await response.text()
+	let payload
+	try {
+		payload = JSON.parse(text)
+	} catch {
+		payload = { error_description : text }
+	}
+	return { ok : response.ok, payload }
+}
+
+function waitMS(ms) {
+	return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+async function refreshGoogleDriveAccessToken(tokens) {
+	const clientID = googleDriveActiveClientID(tokens)
+	const clientSecret = googleDriveActiveClientSecret(tokens)
+	serveIPC.log.info('google-drive', 'Refreshing Google Drive access token')
+	const payload = await googleTokenRequest(buildRefreshTokenBody({ clientID, clientSecret, refreshToken : tokens.refreshToken }))
+	return storeGoogleDriveTokens(payload, tokens, clientID, clientSecret).accessToken
+}
+
+async function googleDriveAccessToken() {
+	const tokens = serveIPC.storeDrive.get('tokens', null)
+	if ( typeof tokens?.accessToken !== 'string' || typeof tokens?.refreshToken !== 'string' ) {
+		throw new Error('Google Drive is not linked yet.')
+	}
+	if ( Number.isFinite(tokens.expiresAt) && tokens.expiresAt > Date.now() + 60000 ) {
+		return tokens.accessToken
+	}
+	return refreshGoogleDriveAccessToken(tokens)
+}
+
+async function googleDriveFetch(url, options = {}, retry = true) {
+	const accessToken = await googleDriveAccessToken()
+	const response = await fetch(url, {
+		...options,
+		headers : {
+			...(options.headers ?? {}),
+			authorization : `Bearer ${accessToken}`,
+		},
+	})
+	if ( response.status === 401 && retry ) {
+		const tokens = serveIPC.storeDrive.get('tokens', null)
+		if ( tokens !== null ) { await refreshGoogleDriveAccessToken(tokens) }
+		return googleDriveFetch(url, options, false)
+	}
+	return response
+}
+
+async function googleDriveJSONResponse(response, fallbackMessage) {
+	const text = await response.text()
+	let payload
+	try {
+		payload = JSON.parse(text)
+	} catch {
+		payload = { error : { message : text } }
+	}
+	if ( !response.ok ) {
+		throw new Error(payload.error?.message ?? fallbackMessage ?? `Google Drive request failed with HTTP ${response.status}`)
+	}
+	return payload
+}
+
+function googleDriveQueryText(value) {
+	return String(value).replace(/\\/gu, '\\\\').replace(/'/gu, '\\\'')
+}
+
+async function findDriveCollectionFolder() {
+	const query = [
+		'mimeType = \'application/vnd.google-apps.folder\'',
+		'trashed = false',
+		`name = '${googleDriveQueryText(GOOGLE_DRIVE_COLLECTION_FOLDER_NAME)}'`,
+		'appProperties has { key=\'fsgModAssistant\' and value=\'collection-link-folder\' }',
+	].join(' and ')
+	const response = await googleDriveFetch(driveFilesURL({
+		fields : ['files(id,name)'],
+		query,
+	}))
+	const payload = await googleDriveJSONResponse(response, `Google Drive folder lookup failed with HTTP ${response.status}`)
+	const folders = Array.isArray(payload.files) ? payload.files : []
+	return folders.find((folder) => typeof folder.id === 'string' && folder.id !== '') ?? null
+}
+
+async function createDriveCollectionFolder() {
+	const response = await googleDriveFetch(driveCreateURL({ fields : ['id', 'name'] }), {
+		body    : JSON.stringify(driveFolderMetadata({ name : GOOGLE_DRIVE_COLLECTION_FOLDER_NAME })),
+		headers : { 'content-type' : 'application/json; charset=UTF-8' },
+		method  : 'POST',
+	})
+	const payload = await googleDriveJSONResponse(response, `Google Drive folder creation failed with HTTP ${response.status}`)
+	if ( typeof payload.id !== 'string' || payload.id === '' ) { throw new Error('Google Drive did not return a folder ID.') }
+	serveIPC.log.info('google-drive', `Drive collection link folder created folderID=${JSON.stringify(payload.id)}`)
+	return payload
+}
+
+async function ensureDriveCollectionFolder() {
+	const existingFolder = await findDriveCollectionFolder()
+	if ( existingFolder !== null ) {
+		serveIPC.log.info('google-drive', `Drive collection link folder found folderID=${JSON.stringify(existingFolder.id)}`)
+		return existingFolder.id
+	}
+	const createdFolder = await createDriveCollectionFolder()
+	return createdFolder.id
+}
+
+async function setDriveManifestReadableByLink(fileID) {
+	const permissionResponse = await googleDriveFetch(drivePermissionURL(fileID), {
+		body    : JSON.stringify(driveAnyoneReaderPermission()),
+		headers : { 'content-type' : 'application/json; charset=UTF-8' },
+		method  : 'POST',
+	})
+	await googleDriveJSONResponse(permissionResponse, `Google Drive sharing failed with HTTP ${permissionResponse.status}`)
+	serveIPC.log.info('google-drive', `Drive manifest sharing permission created fileID=${JSON.stringify(fileID)}`)
+}
+
+async function uploadCollectionManifestToDrive(manifest) {
+	if ( !googleDriveStatus().linked ) { throw new Error('Link Google Drive before copying a short Drive link.') }
+	serveIPC.log.info('google-drive', `Uploading collection manifest to Drive collection=${JSON.stringify(manifest.collection?.name ?? 'Shared collection')} mods=${manifest.mods.length}`)
+	const folderID = await ensureDriveCollectionFolder()
+	const metadata = driveManifestMetadata({
+		appProperties : {
+			collection : manifest.collection?.name ?? 'Shared collection',
+			gameVersion : String(manifest.gameVersion ?? ''),
+		},
+		name : `${safeDownloadFolderName(manifest.collection?.name ?? 'Shared collection')}.fsgcollection.json`,
+		parents : [folderID],
+	})
+	const multipart = driveMultipartBody({ manifest, metadata })
+	const uploadResponse = await googleDriveFetch(driveUploadURL(), {
+		body    : multipart.body,
+		headers : { 'content-type' : multipart.contentType },
+		method  : 'POST',
+	})
+	const uploadPayload = await googleDriveJSONResponse(uploadResponse, `Google Drive upload failed with HTTP ${uploadResponse.status}`)
+	const fileID = uploadPayload.id
+	if ( typeof fileID !== 'string' || fileID === '' ) { throw new Error('Google Drive did not return a file ID.') }
+	serveIPC.log.info('google-drive', `Drive manifest upload complete fileID=${JSON.stringify(fileID)} folderID=${JSON.stringify(folderID)} collection=${JSON.stringify(manifest.collection?.name ?? 'Shared collection')}`)
+	await setDriveManifestReadableByLink(fileID)
+	return {
+		fileID,
+		link : createDriveCollectionLink(fileID),
+		webViewLink : uploadPayload.webViewLink ?? null,
+	}
+}
+
+async function downloadDriveCollectionManifest(fileID) {
+	const publicURL = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileID)}`
+	serveIPC.log.info('google-drive', `Downloading Drive collection manifest fileID=${JSON.stringify(fileID)} auth=${googleDriveStatus().linked}`)
+	const response = googleDriveStatus().linked ?
+		await googleDriveFetch(driveDownloadURL(fileID)) :
+		await fetch(publicURL)
+	const text = await response.text()
+	if ( !response.ok ) {
+		throw new Error(`Google Drive manifest download failed with HTTP ${response.status}.`)
+	}
+	serveIPC.log.info('google-drive', `Drive collection manifest downloaded fileID=${JSON.stringify(fileID)} bytes=${text.length}`)
+	return parseCollectionManifestText(text)
+}
+
+function googleDriveAuthCallbackHTML(statusText) {
+	return `<!doctype html><html><head><meta charset="utf-8"><title>FSG Mod Assistant</title></head><body style="background:#202428;color:#d9e2ef;font-family:system-ui,sans-serif;padding:2rem;"><h1>FSG Mod Assistant</h1><p>${statusText}</p><p>You can close this browser tab and return to FSG Mod Assistant.</p></body></html>`
+}
+
+async function startGoogleDriveLoopbackAuth(state) {
+	let settled = false
+	let timeout = null
+	let codeResolve
+	let codeReject
+	const codePromise = new Promise((resolve, reject) => {
+		codeResolve = resolve
+		codeReject = reject
+	})
+	const server = http.createServer((request, response) => {
+		try {
+			const requestURL = new URL(request.url, `http://${request.headers.host}`)
+			const error = requestURL.searchParams.get('error')
+			const code = requestURL.searchParams.get('code')
+			const returnedState = requestURL.searchParams.get('state')
+			if ( error !== null ) { throw new Error(`Google Drive sign-in failed: ${error}`) }
+			if ( returnedState !== state ) { throw new Error('Google Drive sign-in state did not match.') }
+			if ( typeof code !== 'string' || code === '' ) { throw new Error('Google Drive did not return an authorization code.') }
+			response.writeHead(200, { 'content-type' : 'text/html; charset=utf-8' })
+			response.end(googleDriveAuthCallbackHTML('Google Drive sign-in is complete.'))
+			if ( !settled ) {
+				settled = true
+				clearTimeout(timeout)
+				server.close()
+				codeResolve(code)
+			}
+		} catch (err) {
+			response.writeHead(400, { 'content-type' : 'text/html; charset=utf-8' })
+			response.end(googleDriveAuthCallbackHTML('Google Drive sign-in was not completed.'))
+			if ( !settled ) {
+				settled = true
+				clearTimeout(timeout)
+				server.close()
+				codeReject(err)
+			}
+		}
+	})
+	await new Promise((resolve, reject) => {
+		server.once('error', reject)
+		server.listen(0, '127.0.0.1', resolve)
+	})
+	const address = server.address()
+	if ( typeof address !== 'object' || address === null || !Number.isFinite(address.port) ) {
+		server.close()
+		throw new Error('Could not start Google Drive sign-in callback listener.')
+	}
+	timeout = setTimeout(() => {
+		if ( !settled ) {
+			settled = true
+			server.close()
+			codeReject(new Error('Google Drive sign-in timed out.'))
+		}
+	}, GOOGLE_DRIVE_DESKTOP_AUTH_TIMEOUT_MS)
+	return {
+		codePromise,
+		redirectURI : `http://127.0.0.1:${address.port}`,
+	}
+}
+
+async function linkGoogleDriveDesktop() {
+	const clientID = googleDriveClientID()
+	if ( clientID === '' ) { throw new Error(`Google Drive sharing needs a Desktop OAuth client ID. Set ${GOOGLE_DRIVE_CLIENT_ID_ENV} for development builds.`) }
+	const clientSecret = googleDriveClientSecret()
+	if ( clientSecret === '' ) { throw new Error(`Google Drive sharing needs the Desktop OAuth client secret. Set ${GOOGLE_DRIVE_CLIENT_SECRET_ENV} for development builds.`) }
+	serveIPC.log.info('google-drive', 'Starting Google Drive desktop loopback link flow')
+	const state = crypto.randomBytes(18).toString('base64url')
+	const codeVerifier = createPKCEVerifier()
+	const codeChallenge = createPKCEChallenge(codeVerifier)
+	const { codePromise, redirectURI } = await startGoogleDriveLoopbackAuth(state)
+	const authURL = buildDriveAuthURL({ clientID, codeChallenge, redirectURI, state })
+	serveIPC.windowLib.sendToValidWindow('manifest', 'manifest:driveAuthURL', { authURL })
+	await shell.openExternal(authURL)
+	serveIPC.log.info('google-drive', `Google Drive desktop loopback flow waiting redirectURI=${JSON.stringify(redirectURI)}`)
+	const code = await codePromise
+	const payload = await googleTokenRequest(buildAuthCodeTokenBody({ clientID, clientSecret, code, codeVerifier, redirectURI }))
+	storeGoogleDriveTokens(payload, {}, clientID, clientSecret)
+	serveIPC.log.info('google-drive', 'Google Drive desktop loopback link flow completed')
+	return googleDriveStatus()
+}
+
+async function linkGoogleDriveDevice() {
+	const clientID = googleDriveDeviceClientID()
+	const clientSecret = googleDriveDeviceClientSecret()
+	if ( clientID === '' || clientSecret === '' ) { return googleDriveStatus() }
+	serveIPC.log.info('google-drive', 'Starting Google Drive device-code link flow')
+	const devicePayload = await googleDeviceCodeRequest(buildDeviceCodeBody({ clientID }))
+	const userCode = devicePayload.user_code
+	const verificationURL = devicePayload.verification_url
+	const verificationURLComplete = devicePayload.verification_url_complete
+	const deviceCode = devicePayload.device_code
+	if ( typeof userCode !== 'string' || typeof verificationURL !== 'string' || typeof deviceCode !== 'string' ) {
+		throw new Error('Google did not return a complete device sign-in code.')
+	}
+	const expiresInMS = Math.min(Number(devicePayload.expires_in ?? 1800) * 1000, GOOGLE_DRIVE_DEVICE_MAX_POLL_MS)
+	let intervalMS = Math.max(Number(devicePayload.interval ?? 5), 5) * 1000
+	clipboard.writeText(userCode)
+	const openURL = typeof verificationURLComplete === 'string' && verificationURLComplete !== '' ? verificationURLComplete : verificationURL
+	serveIPC.windowLib.sendToValidWindow('manifest', 'manifest:driveDeviceCode', { userCode, verificationURL, openURL })
+	await shell.openExternal(openURL)
+	serveIPC.log.info('google-drive', `Google Drive device-code flow waiting userCode=${JSON.stringify(userCode)} verificationURL=${JSON.stringify(verificationURL)} openURL=${JSON.stringify(openURL)} expiresInMS=${expiresInMS} intervalMS=${intervalMS}`)
+	const startedAt = Date.now()
+	let pendingLogged = false
+	// Polling Google's device-code endpoint is intentionally sequential; Google controls the required interval.
+	/* eslint-disable no-await-in-loop */
+	while ( Date.now() - startedAt < expiresInMS ) {
+		await waitMS(intervalMS)
+		const tokenResponse = await googleDeviceTokenPoll(buildDeviceTokenBody({ clientID, clientSecret, deviceCode }))
+		if ( tokenResponse.ok ) {
+			storeGoogleDriveTokens(tokenResponse.payload, {}, clientID, clientSecret)
+			serveIPC.log.info('google-drive', 'Google Drive device-code link flow completed')
+			return googleDriveStatus()
+		}
+		const error = tokenResponse.payload.error
+		if ( error === 'authorization_pending' ) {
+			if ( !pendingLogged ) {
+				serveIPC.log.info('google-drive', 'Google Drive device-code flow is still waiting for browser approval')
+				pendingLogged = true
+			}
+			continue
+		}
+		if ( error === 'slow_down' ) {
+			intervalMS += 5000
+			serveIPC.log.info('google-drive', `Google Drive device-code flow slowed polling intervalMS=${intervalMS}`)
+			continue
+		}
+		serveIPC.log.warning('google-drive', `Google Drive device-code token poll failed error=${JSON.stringify(error)} description=${JSON.stringify(tokenResponse.payload.error_description ?? '')}`)
+		if ( error === 'access_denied' ) { throw new Error('Google Drive sign-in was denied.') }
+		if ( error === 'expired_token' ) { throw new Error('Google Drive sign-in code expired. Try Link Drive again.') }
+		throw new Error(tokenResponse.payload.error_description ?? error ?? 'Google Drive sign-in failed.')
+	}
+	/* eslint-enable no-await-in-loop */
+	throw new Error('Google Drive sign-in timed out.')
+}
+
+async function linkGoogleDrive() {
+	try {
+		return await linkGoogleDriveDesktop()
+	} catch (err) {
+		if ( googleDriveDeviceClientID() === '' || googleDriveDeviceClientSecret() === '' ) {
+			throw err
+		}
+		serveIPC.log.warning('google-drive', `Google Drive desktop loopback flow failed; trying device fallback error=${JSON.stringify(err.message)}`)
+		return linkGoogleDriveDevice()
+	}
+}
+
+async function openGoogleDriveURLInEdge(url) {
+	const isDeviceURL = typeof url === 'string' && url.startsWith('https://www.google.com/device')
+	const isOAuthURL = typeof url === 'string' && url.startsWith('https://accounts.google.com/o/oauth2/v2/auth?')
+	if ( !isDeviceURL && !isOAuthURL ) {
+		throw new Error('Only Google Drive sign-in URLs can be opened in Edge from this screen.')
+	}
+	const edgeURL = process.platform === 'win32' ? `microsoft-edge:${url}` : url
+	await shell.openExternal(edgeURL)
+	serveIPC.log.info('google-drive', `Opened Google Drive sign-in URL in Edge url=${JSON.stringify(url)}`)
+	return { ok : true }
+}
+
+function disconnectGoogleDrive() {
+	serveIPC.storeDrive.delete('tokens')
+	serveIPC.log.info('google-drive', 'Google Drive disconnected')
+	return googleDriveStatus()
 }
 
 function validateCollectionManifest(manifest) {
@@ -5276,11 +7302,44 @@ function disableCollectionModRecord(collection) {
 				targetPath,
 			})
 
-			return { fileName, modName, ok : true, targetPath }
+			return {
+				collectionKey : collection.key,
+				fileName,
+				modName,
+				modUUID       : modRecord.uuid,
+				ok            : true,
+				sourcePath,
+				targetPath,
+			}
 		} catch (err) {
-			return { error : err.message, fileName, modName, ok : false, targetPath : sourcePath }
+			return { error : err.message, fileName, modName, ok : false, sourcePath, targetPath : sourcePath }
 		}
 	}
+}
+
+function disabledModRecordByFileName(collectionKey, fileName) {
+	const collection = serveIPC.modCollect.getModCollection(collectionKey)
+	if ( typeof collection?.mods !== 'object' ) { return null }
+	const fileNameLower = fileName.toLocaleLowerCase()
+	return Object.values(collection.mods).find((modRecord) => (
+		modRecord?.fileDetail?.isDisabled === true &&
+		path.basename(modRecord.fileDetail.fullPath).toLocaleLowerCase() === fileNameLower
+	)) ?? null
+}
+
+function refreshClientAfterFastFileChanges(results, disabled) {
+	const changed = results.filter((result) => result.ok && typeof result.collectionKey === 'string' && typeof result.modUUID === 'string')
+	if ( changed.length === 0 ) { return false }
+
+	for ( const result of changed ) {
+		if ( !serveIPC.modCollect.setModDisabledState(result.collectionKey, result.modUUID, disabled, result.targetPath) ) {
+			return false
+		}
+	}
+
+	invalidateModLibrarySummary()
+	refreshClientModList(false)
+	return true
 }
 
 function gameLogIssueSeverity(line) {
@@ -5420,7 +7479,15 @@ async function scanGameLogCollectionIssues({ collectionKey } = {}) {
 	}
 }
 
-async function disableSelectedCollectionMods({ modIDs = [] } = {}) {
+function fileBatchProgress(event) {
+	return (progress) => {
+		if ( event.sender.isDestroyed() ) { return }
+		event.sender.send('files:batchStatus', progress)
+	}
+}
+
+// eslint-disable-next-line complexity
+async function disableSelectedCollectionMods({ modIDs = [], operationId = null } = {}, progressCallback = null) {
 	if ( !Array.isArray(modIDs) || modIDs.length === 0 ) { throw new Error('No mods were selected.') }
 
 	const recordsByCollection = new Map()
@@ -5433,20 +7500,37 @@ async function disableSelectedCollectionMods({ modIDs = [] } = {}) {
 	}
 
 	const results = []
+	let processed = 0
+	const total = [...recordsByCollection.values()].reduce((sum, records) => sum + records.length, 0)
+	progressCallback?.({ current : 0, operation : 'disable', operationId, total })
 	for ( const [collectionKey, records] of recordsByCollection ) {
 		// eslint-disable-next-line no-await-in-loop
 		const collection = await collectionByKey(collectionKey)
 		const disableRecord = disableCollectionModRecord(collection)
 		for ( const modRecord of records ) {
 			// eslint-disable-next-line no-await-in-loop
-			results.push(await disableRecord(modRecord))
+			const result = await disableRecord(modRecord)
+			results.push(result)
+			processed++
+			progressCallback?.({
+				current : processed,
+				fileName : path.basename(modRecord?.fileDetail?.fullPath ?? ''),
+				modName : modRecord?.fileDetail?.shortName ?? null,
+				ok : result.ok === true,
+				operation : 'disable',
+				operationId,
+				total,
+			})
 		}
 	}
 
 	if ( results.some((result) => result.ok) ) {
-		funcLib.general.toggleFolderDirty()
-		await processModFoldersAndWait()
-		invalidateModLibrarySummary()
+		const didFastRefresh = refreshClientAfterFastFileChanges(results, true)
+		if ( !didFastRefresh ) {
+			funcLib.general.toggleFolderDirty()
+			await processModFoldersAndWait()
+			invalidateModLibrarySummary()
+		}
 	}
 
 	return {
@@ -5482,7 +7566,7 @@ async function listDisabledCollectionMods({ collectionKey } = {}) {
 	return { collectionName : collection.name, entries, ok : true }
 }
 
-async function restoreDisabledCollectionMods({ collectionKey, fileNames = [] } = {}) {
+async function restoreDisabledCollectionMods({ collectionKey, fileNames = [], operationId = null } = {}, progressCallback = null) {
 	if ( !Array.isArray(fileNames) || fileNames.length === 0 ) { throw new Error('No disabled mods were selected.') }
 	const collection = await collectionByKey(collectionKey)
 	const collectionRoot = path.resolve(collection.path)
@@ -5490,10 +7574,13 @@ async function restoreDisabledCollectionMods({ collectionKey, fileNames = [] } =
 	const disabledRoot = path.resolve(disabledFolder)
 
 	const results = []
+	let processed = 0
+	progressCallback?.({ current : 0, operation : 'enable', operationId, total : fileNames.length })
 	for ( const rawFileName of fileNames ) {
 		const fileName = safeDownloadFileName(rawFileName)
 		const sourcePath = path.resolve(path.join(disabledFolder, fileName))
 		const modName = path.basename(fileName, path.extname(fileName))
+		const modRecord = disabledModRecordByFileName(collectionKey, fileName)
 		try {
 			if ( path.extname(sourcePath).toLowerCase() !== '.zip' ) { throw new Error('Selected file is not a ZIP mod.') }
 			if ( !pathIsInsideFolder(sourcePath, disabledRoot) ) { throw new Error('Selected ZIP is outside the disabled folder.') }
@@ -5511,16 +7598,37 @@ async function restoreDisabledCollectionMods({ collectionKey, fileNames = [] } =
 				stagedPath     : sourcePath,
 				targetPath,
 			})
-			results.push({ fileName, modName, ok : true, targetPath })
+			results.push({
+				collectionKey,
+				fileName,
+				modName,
+				modUUID : modRecord?.uuid ?? null,
+				ok      : true,
+				sourcePath,
+				targetPath,
+			})
 		} catch (err) {
-			results.push({ error : err.message, fileName, modName, ok : false, targetPath : sourcePath })
+			results.push({ error : err.message, fileName, modName, ok : false, sourcePath, targetPath : sourcePath })
 		}
+		processed++
+		progressCallback?.({
+			current : processed,
+			fileName,
+			modName,
+			ok : results.at(-1)?.ok === true,
+			operation : 'enable',
+			operationId,
+			total : fileNames.length,
+		})
 	}
 
 	if ( results.some((result) => result.ok) ) {
-		funcLib.general.toggleFolderDirty()
-		await processModFoldersAndWait()
-		invalidateModLibrarySummary()
+		const didFastRefresh = refreshClientAfterFastFileChanges(results, false)
+		if ( !didFastRefresh ) {
+			funcLib.general.toggleFolderDirty()
+			await processModFoldersAndWait()
+			invalidateModLibrarySummary()
+		}
 	}
 
 	return {
@@ -5592,14 +7700,92 @@ async function disableRecentCollectionMods({ collectionKey, items = [] } = {}) {
 	}
 }
 
+function compactCollectionManifestSource(source) {
+	if ( source?.type === 'modhub' && Number.isFinite(Number(source.id)) ) { return ['m', Number(source.id)] }
+	if ( source?.type === 'github' && typeof source.url === 'string' ) { return ['g', source.url] }
+	if ( source?.type === 'itch' && typeof source.url === 'string' ) { return ['i', source.url] }
+	if ( source?.type === 'kingmods' && typeof source.url === 'string' ) { return ['k', source.url] }
+	if ( source?.type === 'manual' && typeof source.url === 'string' ) { return ['x', source.url] }
+	return null
+}
+
+function expandCollectionManifestSource(source) {
+	if ( !Array.isArray(source) ) { return null }
+	const [type, value] = source
+	if ( type === 'm' && Number.isFinite(Number(value)) ) {
+		return { id : Number(value), type : 'modhub', url : funcLib.general.doModHub(Number(value)) }
+	}
+	if ( type === 'g' && typeof value === 'string' ) { return { type : 'github', url : value } }
+	if ( type === 'i' && typeof value === 'string' ) { return { type : 'itch', url : value } }
+	if ( type === 'k' && typeof value === 'string' ) { return { type : 'kingmods', url : value } }
+	if ( type === 'x' && typeof value === 'string' ) { return { type : 'manual', url : value } }
+	return null
+}
+
+function compactCollectionManifestMod(mod) {
+	const fileName = mod.fileName === `${mod.name}.zip` ? null : mod.fileName
+	const sources = (Array.isArray(mod.sources) ? mod.sources : [])
+		.map((source) => compactCollectionManifestSource(source))
+		.filter((source) => source !== null)
+	const compact = [mod.name, fileName, mod.version ?? null, sources]
+	while ( compact.length > 1 && (compact.at(-1) === null || (Array.isArray(compact.at(-1)) && compact.at(-1).length === 0)) ) {
+		compact.pop()
+	}
+	return compact
+}
+
+function expandCompactCollectionManifest(payload) {
+	if ( typeof payload !== 'object' || payload === null || !Array.isArray(payload.m) ) {
+		throw new Error('This is not a supported FSG Mod Assistant collection manifest.')
+	}
+	return validateCollectionManifest({
+		collection : { name : typeof payload.c === 'string' ? payload.c : 'Shared collection' },
+		exportedAt : typeof payload.e === 'string' ? payload.e : null,
+		gameVersion : typeof payload.g === 'string' ? payload.g : null,
+		mods : payload.m.map((mod) => {
+			if ( !Array.isArray(mod) ) { return {} }
+			const [name, fileName, version, sources] = mod
+			return {
+				fileName : typeof fileName === 'string' ? fileName : `${name}.zip`,
+				name,
+				sources : (Array.isArray(sources) ? sources : [])
+					.map((source) => expandCollectionManifestSource(source))
+					.filter((source) => source !== null),
+				version : typeof version === 'string' ? version : null,
+			}
+		}),
+		schema  : COLLECTION_MANIFEST_SCHEMA,
+		version : COLLECTION_MANIFEST_VERSION,
+	})
+}
+
+function compactCollectionManifest(manifest) {
+	return {
+		c : manifest.collection?.name ?? 'Shared collection',
+		e : manifest.exportedAt ?? null,
+		g : manifest.gameVersion ?? null,
+		m : manifest.mods.map((mod) => compactCollectionManifestMod(mod)),
+	}
+}
+
 function collectionManifestShareCode(manifest) {
-	const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(manifest)), { level : 9 })
-	return `${COLLECTION_SHARE_PREFIX}${compressed.toString('base64url')}`
+	const compressed = zlib.brotliCompressSync(Buffer.from(JSON.stringify(compactCollectionManifest(manifest))), {
+		params : { [zlib.constants.BROTLI_PARAM_QUALITY] : 11 },
+	})
+	return `${COLLECTION_SHARE_PREFIX_V2}${compressed.toString('base64url')}`
 }
 
 function parseCollectionManifestText(rawText) {
 	if ( typeof rawText !== 'string' || rawText.trim() === '' ) { throw new Error('No collection manifest was supplied.') }
 	const cleanText = rawText.trim()
+	if ( cleanText.startsWith(COLLECTION_SHARE_PREFIX_V2) ) {
+		const encoded = cleanText.slice(COLLECTION_SHARE_PREFIX_V2.length)
+		try {
+			return expandCompactCollectionManifest(JSON.parse(zlib.brotliDecompressSync(Buffer.from(encoded, 'base64url')).toString('utf8')))
+		} catch {
+			throw new Error('The copied collection link is damaged or incomplete.')
+		}
+	}
 	if ( cleanText.startsWith(COLLECTION_SHARE_PREFIX) ) {
 		const encoded = cleanText.slice(COLLECTION_SHARE_PREFIX.length)
 		try {
@@ -5739,9 +7925,24 @@ async function importCollectionManifestFromFile() {
 async function exportCollectionManifest(collectionKey, mode) {
 	const manifest = createCollectionManifest(collectionKey)
 	if ( mode === 'clipboard' ) {
+		const driveStatus = googleDriveStatus()
+		if ( driveStatus.linked ) {
+			const driveResult = await uploadCollectionManifestToDrive(manifest)
+			clipboard.writeText(driveResult.link)
+			return {
+				count : manifest.mods.length,
+				fileID : driveResult.fileID,
+				length : driveResult.link.length,
+				link : driveResult.link,
+				mode,
+				ok   : true,
+				shareMode : 'drive',
+				webViewLink : driveResult.webViewLink,
+			}
+		}
 		const shareCode = collectionManifestShareCode(manifest)
 		clipboard.writeText(shareCode)
-		return { count : manifest.mods.length, length : shareCode.length, mode, ok : true }
+		return { count : manifest.mods.length, driveState : driveStatus.state, length : shareCode.length, link : shareCode, mode, ok : true, shareMode : 'embedded' }
 	}
 
 	const suggestedName = `${safeDownloadFolderName(manifest.collection.name)}.fsgcollection.json`
@@ -5754,8 +7955,23 @@ async function exportCollectionManifest(collectionKey, mode) {
 	return { count : manifest.mods.length, filePath : result.filePath, mode : 'file', ok : true }
 }
 
+async function importCollectionManifestFromText(rawText) {
+	if ( typeof rawText !== 'string' || rawText.trim() === '' ) {
+		throw new Error('Paste a collection manifest link first.')
+	}
+	try {
+		const driveLink = parseDriveCollectionLink(rawText)
+		return resolveCollectionManifest(await downloadDriveCollectionManifest(driveLink.fileID))
+	} catch (err) {
+		if ( err.message.includes('Drive collection link') || err.message.includes('Invalid Google Drive file ID') ) {
+			return resolveCollectionManifest(parseCollectionManifestText(rawText))
+		}
+		throw err
+	}
+}
+
 async function importCollectionManifestFromClipboard() {
-	return resolveCollectionManifest(parseCollectionManifestText(clipboard.readText()))
+	return importCollectionManifestFromText(clipboard.readText())
 }
 
 // MARK: download
@@ -5849,15 +8065,452 @@ function saveCompare_open(zipMode = false) {
 
 // MARK: input bindings
 ipcMain.on('dispatch:input',    ()        => { serveIPC.windowLib.createNamedWindow('input') })
+ipcMain.on('dispatch:keybind_review', (_, collectKey) => { serveIPC.windowLib.createNamedWindow('keybind_review', { collectKey }) })
 ipcMain.handle('input:list',    ()        => funcLib.inputManage.list())
 ipcMain.handle('input:load',    (_, s)    => funcLib.inputManage.load(s))
 ipcMain.handle('input:delete',  (_, s)    => funcLib.inputManage.delete(s))
 ipcMain.handle('input:copy',    (_, s, d) => funcLib.inputManage.copy(s, d))
 ipcMain.handle('input:restore', (_, s, v) => funcLib.inputManage.restore(s, v))
 
+function keybindEditContext(collectKey) {
+	const collection = serveIPC.modCollect.getModCollection(collectKey)
+	if ( !collection ) { throw new Error('Collection not found.') }
+	const gameVersion = Number(serveIPC.modCollect.getSafeNote(collectKey, 'version')) || Number(serveIPC.storeSet.get('game_version'))
+	const settingsPath = funcLib.prefs.verGet('game_settings', gameVersion)
+	const inputPath = settingsPath ? path.join(path.dirname(settingsPath), 'inputBinding.xml') : ''
+	if ( !inputPath || !fs.existsSync(inputPath) ) { throw new Error(`No saved inputBinding.xml was found for FS${gameVersion}. Run the game and save key bindings first.`) }
+	return { collection, gameVersion, inputPath }
+}
+
+function xmlAttribute(tag, name) {
+	const match = new RegExp(`\\b${name}\\s*=\\s*(["'])(.*?)\\1`, 'iu').exec(tag)
+	return match?.[2] ?? null
+}
+
+function setXMLAttribute(tag, name, value) {
+	const escapedValue = String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
+	const attrRegex = new RegExp(`(\\b${name}\\s*=\\s*)(["'])(.*?)\\2`, 'iu')
+	if ( attrRegex.test(tag) ) { return tag.replace(attrRegex, `$1"${escapedValue}"`) }
+	return tag.replace(/\s*\/?>$/u, (close) => ` ${name}="${escapedValue}"${close.trimStart()}`)
+}
+
+function findActionBindingBlock(xml, action) {
+	for ( const match of xml.matchAll(/<actionbinding\b[^>]*>[\s\S]*?<\/actionbinding\s*>/giu) ) {
+		const openingTag = /^<actionbinding\b[^>]*>/iu.exec(match[0])?.[0] ?? ''
+		if ( xmlAttribute(openingTag, 'ACTION') === action ) { return { block : match[0], start : match.index } }
+	}
+	return null
+}
+
+function replaceBindingTag(tag, input, modifier) {
+	const originalIndex = xmlAttribute(tag, 'index') ?? '1'
+	const originalAxis = xmlAttribute(tag, 'axisComponent') ?? '+'
+	let updated = setXMLAttribute(tag, 'device', 'KB_MOUSE_DEFAULT')
+	updated = setXMLAttribute(updated, 'input', input)
+	updated = setXMLAttribute(updated, 'modifier', modifier)
+	updated = setXMLAttribute(updated, 'axisComponent', originalAxis)
+	return setXMLAttribute(updated, 'index', originalIndex)
+}
+
+function replaceExistingActionBinding(xml, actionInfo, bindingIndex, input, modifier) {
+	const { block, start } = actionInfo
+	const innerStart = /^<actionbinding\b[^>]*>/iu.exec(block)?.[0].length ?? 0
+	const closingStart = block.toLocaleLowerCase().lastIndexOf('</actionbinding')
+	const inner = block.slice(innerStart, closingStart)
+	const bindings = [...inner.matchAll(/<binding\b[^>]*\/?\s*>/giu)]
+	if ( bindingIndex !== null && bindingIndex >= bindings.length ) { throw new Error('This binding changed since the report was loaded. Rescan the collection and try again.') }
+	if ( bindingIndex !== null ) {
+		const target = bindings[bindingIndex]
+		const updatedBlock = block.slice(0, innerStart + target.index) + replaceBindingTag(target[0], input, modifier) + block.slice(innerStart + target.index + target[0].length)
+		return xml.slice(0, start) + updatedBlock + xml.slice(start + block.length)
+	}
+	const newline = xml.includes('\r\n') ? '\r\n' : '\n'
+	const indentation = /(?:\r?\n)([\t ]*)<binding\b/iu.exec(inner)?.[1] ?? '\t\t'
+	const childIndent = /(?:\r?\n)([\t ]*)<actionbinding\b/iu.exec(xml)?.[1] ?? '\t'
+	const addedBinding = `${newline}${indentation}<binding device="KB_MOUSE_DEFAULT" input="${input}" axisComponent="+" index="1" modifier="${modifier}"/>${newline}${childIndent}`
+	const updatedBlock = block.slice(0, closingStart) + addedBinding + block.slice(closingStart)
+	return xml.slice(0, start) + updatedBlock + xml.slice(start + block.length)
+}
+
+function appendNewActionBinding(xml, action, input, modifier) {
+	const newline = xml.includes('\r\n') ? '\r\n' : '\n'
+	const actionIndent = /(?:\r?\n)([\t ]*)<actionbinding\b/iu.exec(xml)?.[1] ?? '\t'
+	const bindingIndent = `${actionIndent}\t`
+	const newBlock = `${newline}${actionIndent}<actionbinding action="${action}">${newline}${bindingIndent}<binding device="KB_MOUSE_DEFAULT" input="${input}" axisComponent="+" index="1" modifier="${modifier}"/>${newline}${actionIndent}</actionbinding>`
+	const rootClose = /<\/inputbinding\s*>/iu
+	if ( !rootClose.test(xml) ) { throw new Error('The inputBinding.xml structure was not recognized; no changes were written.') }
+	return xml.replace(rootClose, (closingTag) => `${newBlock}${newline}${closingTag}`)
+}
+
+function replaceActionBindingXML(xml, action, bindingIndex, input, modifier) {
+	const actionInfo = findActionBindingBlock(xml, action)
+	return actionInfo === null
+		? appendNewActionBinding(xml, action, input, modifier)
+		: replaceExistingActionBinding(xml, actionInfo, bindingIndex, input, modifier)
+}
+
+async function findKeybindConflicts(inputPath, action, input, modifier, gameVersion) {
+	const profile = await new inputBinds(inputPath).getInfo()
+	if ( !profile ) { throw new Error('The saved inputBinding.xml could not be read.') }
+	const matchingActions = [...new Set((profile.actionbinding ?? [])
+		.filter((entry) => {
+			const otherAction = String(entry?.$?.ACTION ?? '')
+			return otherAction !== '' && otherAction !== action && (entry.binding ?? []).some((binding) =>
+				binding?.$?.DEVICE === 'KB_MOUSE_DEFAULT' && binding?.$?.INPUT === input && (binding?.$?.MODIFIER ?? '') === modifier)
+		})
+		.map((entry) => String(entry.$.ACTION)))]
+	return Promise.all(matchingActions.map(async (otherAction) => {
+		const localized = await serveIPC.l10n.getText(`$l10n_input_${otherAction}`, gameVersion, true)
+		const text = localized?.entry
+		const description = typeof text === 'string' && text !== `input_${otherAction.toLocaleLowerCase()}` && !/^~~.*~~$/u.test(text) ? text : null
+		return { action : otherAction, description }
+	}))
+}
+
+function assertCollectionHasActiveKeybind(collectKey, action) {
+	const mods = serveIPC.modCollect.getModListFromCollection(collectKey)
+	if ( !mods.some((mod) => !mod.fileDetail?.isDisabled && Object.hasOwn(mod.modDesc?.binds ?? {}, action)) ) {
+		throw new Error('That action is not declared by an active mod in this collection.')
+	}
+}
+
+function validateKeybindEditInput(input, modifier) {
+	if ( !/^KEY_[A-Za-z0-9_]+$/u.test(input) || (modifier !== '' && !['KEY_lctrl', 'KEY_lshift', 'KEY_lalt'].includes(modifier)) ) {
+		throw new Error('The captured keyboard key or modifier is not supported.')
+	}
+}
+
+function validateKeybindSavePayload(payload) {
+	const action = String(payload?.action ?? '')
+	const input = String(payload?.input ?? '')
+	const modifier = String(payload?.modifier ?? '')
+	const bindingIndex = payload?.bindingIndex === null ? null : Number(payload?.bindingIndex)
+	validateKeybindEditInput(input, modifier)
+	if ( bindingIndex !== null && (!Number.isInteger(bindingIndex) || bindingIndex < 0) ) {
+		throw new Error('The key binding details are invalid.')
+	}
+	return { action, bindingIndex, input, modifier }
+}
+
+function keybindConflictConfirmationKey(conflicts) {
+	return crypto.createHash('sha256').update(JSON.stringify(conflicts.map((item) => item.action).sort())).digest('hex')
+}
+
+async function saveKeybindEdit(payload) {
+	if ( serveIPC.isGameRunning ) { throw new Error('Close Farming Simulator before changing its key bindings.') }
+	const { gameVersion, inputPath } = keybindEditContext(payload?.collectKey)
+	const { action, bindingIndex, input, modifier } = validateKeybindSavePayload(payload)
+	assertCollectionHasActiveKeybind(payload.collectKey, action)
+	await assertSavedKeybindIsEditable(inputPath, action, bindingIndex)
+	const conflicts = await findKeybindConflicts(inputPath, action, input, modifier, gameVersion)
+	const confirmationKey = keybindConflictConfirmationKey(conflicts)
+	if ( conflicts.length !== 0 && payload?.confirmationKey !== confirmationKey ) { return { requiresConfirmation : true, conflicts, confirmationKey } }
+	const original = await fsPromise.readFile(inputPath, 'utf8')
+	const updated = replaceActionBindingXML(original, action, bindingIndex, input, modifier)
+	const parsed = await new inputBinds(inputPath).getInfo()
+	if ( !parsed ) { throw new Error('The active inputBinding.xml could not be parsed; no changes were written.') }
+	const backupFolder = path.join(app.getPath('userData'), 'inputSets')
+	await fsPromise.mkdir(backupFolder, { recursive : true })
+	const backupName = `Auto Keybind Backup FS${gameVersion} ${new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-')}.xml`
+	const backupPath = path.join(backupFolder, backupName)
+	await fsPromise.copyFile(inputPath, backupPath)
+	const temporaryPath = `${inputPath}.${process.pid}.keybind.tmp`
+	try {
+		await fsPromise.writeFile(temporaryPath, updated, 'utf8')
+		await fsPromise.rename(temporaryPath, inputPath)
+	} catch (err) {
+		await fsPromise.rm(temporaryPath, { force : true })
+		throw err
+	}
+	const verify = await new inputBinds(inputPath).getInfo()
+	const savedAction = verify?.actionbinding?.find((entry) => entry?.$?.ACTION === action)
+	const savedBinding = savedAction?.binding?.find((binding) => binding?.$?.DEVICE === 'KB_MOUSE_DEFAULT' && binding?.$?.INPUT === input && (binding?.$?.MODIFIER ?? '') === modifier)
+	if ( !savedBinding ) {
+		await fsPromise.copyFile(backupPath, inputPath)
+		throw new Error('The key change did not verify after saving. The original profile was restored from its automatic backup.')
+	}
+	return { saved : true, backupName, gameVersion }
+}
+
+async function assertSavedKeybindIsEditable(inputPath, action, bindingIndex) {
+	if ( bindingIndex === null || bindingIndex === undefined ) { return }
+	const profile = await new inputBinds(inputPath).getInfo()
+	const currentAction = profile?.actionbinding?.find((entry) => entry?.$?.ACTION === action)
+	const currentBinding = currentAction?.binding?.[Number(bindingIndex)]
+	if ( !currentBinding ) { throw new Error('This binding changed since the report was loaded. Rescan the collection and try again.') }
+	if ( currentBinding.$?.DEVICE !== 'KB_MOUSE_DEFAULT' ) { throw new Error('Only keyboard and mouse bindings can be changed in this first editing step.') }
+}
+
+ipcMain.handle('keybind:previewEdit', async (_, payload) => {
+	const { gameVersion, inputPath } = keybindEditContext(payload?.collectKey)
+	const action = String(payload?.action ?? '')
+	assertCollectionHasActiveKeybind(payload.collectKey, action)
+	const input = String(payload?.input ?? '')
+	const modifier = String(payload?.modifier ?? '')
+	await assertSavedKeybindIsEditable(inputPath, action, payload?.bindingIndex)
+	validateKeybindEditInput(input, modifier)
+	const conflicts = await findKeybindConflicts(inputPath, action, input, modifier, gameVersion)
+	const confirmationKey = crypto.createHash('sha256').update(JSON.stringify(conflicts.map((item) => item.action).sort())).digest('hex')
+	return { conflicts, confirmationKey }
+})
+
+ipcMain.handle('keybind:saveEdit', (_, payload) => saveKeybindEdit(payload))
+
+const keybindDescriptionCache = new Map()
+const keybindL10nParser = new XMLParser({
+	attributeNamePrefix : '@_',
+	ignoreAttributes : false,
+	removeNSPrefix : true,
+	textNodeName : '#text',
+	trimValues : true,
+})
+
+function collectModActionDescriptions(xml, actionIDs, locale) {
+	const descriptions = new Map()
+	let parsed
+	try { parsed = keybindL10nParser.parse(xml) }
+	catch { return descriptions }
+	const localeOrder = [...new Set([String(locale ?? '').split(/[-_]/u)[0].toLocaleLowerCase(), 'en'].filter(Boolean))]
+	const actionsByName = new Map(actionIDs.flatMap((action) => [[`input_${action}`.toLocaleLowerCase(), action], [action.toLocaleLowerCase(), action]]))
+	const visit = (node) => {
+		if ( Array.isArray(node) ) { for ( const item of node ) { visit(item) }; return }
+		if ( node === null || typeof node !== 'object' ) { return }
+		const rawName = String(node['@_name'] ?? node['@_id'] ?? '')
+		const normalizedName = rawName.replace(/^\$?l10n_/iu, '').toLocaleLowerCase()
+		const actionName = actionsByName.get(normalizedName)
+		if ( actionName ) {
+			const candidate = [...localeOrder.map((language) => node[language]), node['@_text'], node['#text']]
+				.find((value) => typeof value === 'string' && value.trim() !== '')
+			if ( candidate && !descriptions.has(actionName) ) { descriptions.set(actionName, candidate.trim()) }
+		}
+		for ( const child of Object.values(node) ) { if ( child !== node ) { visit(child) } }
+	}
+	visit(parsed)
+	return descriptions
+}
+
+function mergeKeybindDescriptions(target, contents, actionIDs, locale) {
+	if ( typeof contents !== 'string' || contents.length > 2 * 1024 * 1024 ) { return }
+	for ( const [action, description] of collectModActionDescriptions(contents, actionIDs, locale) ) {
+		if ( !target.has(action) ) { target.set(action, description) }
+	}
+}
+
+function modLocalizationPrefix(xml) {
+	return /<l10n\b[^>]*\bfilenamePrefix\s*=\s*(["'])(.*?)\1/iu.exec(xml)?.[2]
+}
+
+function keybindLocaleSuffixes(locale) {
+	const language = String(locale ?? '').split(/[-_]/u)[0].toLocaleLowerCase()
+	return [...new Set([language, 'en'].filter(Boolean))]
+}
+
+async function readModDirectoryKeybindDescriptions(filePath, locale, actionIDs, descriptions) {
+	const modDescXML = await fsPromise.readFile(path.join(filePath, 'modDesc.xml'), 'utf8')
+	const prefix = modLocalizationPrefix(modDescXML)
+	if ( prefix && !prefix.split(/[\\/]+/u).includes('..') ) {
+		const base = prefix.replaceAll('\\', '/')
+		const localizedFiles = await Promise.all(keybindLocaleSuffixes(locale).map(async (suffix) => {
+			try { return await fsPromise.readFile(path.join(filePath, `${base}_${suffix}.xml`), 'utf8') }
+			catch { return null }
+		}))
+		for ( const contents of localizedFiles ) { mergeKeybindDescriptions(descriptions, contents, actionIDs, locale) }
+	}
+	mergeKeybindDescriptions(descriptions, modDescXML, actionIDs, locale)
+}
+
+function findModLocalizationEntry(entries, candidate) {
+	return entries[candidate] ?? Object.values(entries).find((item) => item.name.toLocaleLowerCase() === candidate.toLocaleLowerCase())
+}
+
+async function readModZipKeybindDescriptions(filePath, locale, actionIDs, descriptions) {
+	const zip = new StreamZip.async({ file : filePath })
+	try {
+		const entries = await zip.entries()
+		const modDescEntry = Object.values(entries).find((entry) => entry.name.toLocaleLowerCase() === 'moddesc.xml')
+		if ( !modDescEntry || modDescEntry.size > 2 * 1024 * 1024 ) { return }
+		const modDescXML = (await zip.entryData(modDescEntry.name)).toString('utf8')
+		const prefix = modLocalizationPrefix(modDescXML)
+		if ( prefix && !prefix.split(/[\\/]+/u).includes('..') ) {
+			const base = prefix.replaceAll('\\', '/').replace(/^\.\//u, '')
+			const localizedEntries = keybindLocaleSuffixes(locale)
+				.map((suffix) => findModLocalizationEntry(entries, `${base}_${suffix}.xml`))
+				.filter((entry) => entry && entry.size <= 2 * 1024 * 1024)
+			const localizedFiles = await Promise.all(localizedEntries.map(async (entry) => (await zip.entryData(entry.name)).toString('utf8')))
+			for ( const contents of localizedFiles ) { mergeKeybindDescriptions(descriptions, contents, actionIDs, locale) }
+		}
+		mergeKeybindDescriptions(descriptions, modDescXML, actionIDs, locale)
+	} finally { await zip.close() }
+}
+
+function cacheModKeybindDescriptions(cacheKey, descriptions) {
+	keybindDescriptionCache.set(cacheKey, descriptions)
+	if ( keybindDescriptionCache.size > 500 ) { keybindDescriptionCache.delete(keybindDescriptionCache.keys().next().value) }
+	return descriptions
+}
+
+function profileBindingSignature(binding) {
+	return JSON.stringify([
+		binding.DEVICE === 'KB_MOUSE_DEFAULT' ? 'keyboard' : (binding.DEVICE ? 'controller' : ''),
+		binding.INPUT ?? '', binding.MODIFIER ?? '', binding.AXISCOMPONENT ?? '', binding.INDEX ?? '',
+	])
+}
+
+async function getModKeybindDescriptions(mod, locale) {
+	const filePath = mod?.fileDetail?.fullPath
+	if ( typeof filePath !== 'string' || !filePath ) { return new Map() }
+	let stat
+	try { stat = await fsPromise.stat(filePath) }
+	catch { return new Map() }
+	const cacheKey = `${filePath}|${stat.size}|${stat.mtimeMs}|${locale}`
+	if ( keybindDescriptionCache.has(cacheKey) ) { return keybindDescriptionCache.get(cacheKey) }
+	const descriptions = new Map()
+	const actionIDs = Object.keys(mod.modDesc?.binds ?? {})
+	try {
+		if ( stat.isDirectory() ) { await readModDirectoryKeybindDescriptions(filePath, locale, actionIDs, descriptions) }
+		else if ( path.extname(filePath).toLocaleLowerCase() === '.zip' ) { await readModZipKeybindDescriptions(filePath, locale, actionIDs, descriptions) }
+	} catch (err) {
+		serveIPC.log?.debug?.('keybind-review', `Could not read mod action descriptions from ${path.basename(filePath)}: ${err.message}`)
+	}
+	return cacheModKeybindDescriptions(cacheKey, descriptions)
+}
+
+async function loadGameActionDescriptions(actions, gameVersion) {
+	const entries = await Promise.all([...new Set(actions)].map(async (action) => {
+		const localized = await serveIPC.l10n.getText(`$l10n_input_${action}`, gameVersion, true)
+		const entry = localized?.entry
+		const missing = typeof entry !== 'string' || entry === `input_${action.toLocaleLowerCase()}` || /^~~.*~~$/u.test(entry)
+		return [action, missing ? null : entry]
+	}))
+	return new Map(entries)
+}
+
+function appendKeybindGroup(keyGroups, signature, entry) {
+	if ( !signature || entry.binding === '' ) { return }
+	keyGroups.set(signature, [...(keyGroups.get(signature) ?? []), entry])
+}
+
+function createModKeybindRow(mod, action, declaredBinds, descriptions, profileActions, gameActionDescriptions) {
+	const hasSavedAction = profileActions.has(action)
+	const cachedDescription = mod.l10n?.actions?.[action]
+	const localizedModDescription = descriptions.get(action)
+		?? (typeof cachedDescription === 'string' ? cachedDescription : null)
+		?? cachedDescription?.[serveIPC.l10n.currentLocale]
+		?? cachedDescription?.en
+	const bindings = hasSavedAction ? profileActions.get(action).map((binding, index) => ({
+		label : [binding.MODIFIER, binding.INPUT].filter(Boolean).join(' + '),
+		signature : profileBindingSignature(binding),
+		index,
+		device : binding.DEVICE ?? '',
+	})) : (Array.isArray(declaredBinds) ? declaredBinds : [declaredBinds]).filter(Boolean).map((label) => ({ label : String(label), signature : `default:${String(label).trim().toLocaleLowerCase()}`, index : null, device : 'KB_MOUSE_DEFAULT' }))
+	return {
+		action,
+		description : localizedModDescription ?? gameActionDescriptions.get(action),
+		category : mod.modDesc?.actions?.[action] ?? 'Unknown',
+		bindings,
+		modName : mod.fileDetail?.shortName ?? mod.uuid,
+		source : hasSavedAction ? 'profile' : 'mod-default',
+	}
+}
+
+function addModRowToKeybindReport(action, row, rows, keyGroups) {
+	rows.push(row)
+	for ( const binding of row.bindings ) {
+		appendKeybindGroup(keyGroups, binding.signature, {
+			action,
+			binding : binding.label,
+			category : row.category,
+			collectionMod : true,
+			description : row.description,
+			modName : row.modName,
+			source : row.source,
+		})
+	}
+}
+
+function appendModKeybindRows(mod, descriptions, profileActions, gameActionDescriptions, rows, keyGroups) {
+	for ( const [action, declaredBinds] of Object.entries(mod.modDesc?.binds ?? {}) ) {
+		const row = createModKeybindRow(mod, action, declaredBinds, descriptions, profileActions, gameActionDescriptions)
+		addModRowToKeybindReport(action, row, rows, keyGroups)
+	}
+}
+
+async function buildCollectionModKeybindRows(collectionMods, profileActions, gameActionDescriptions, locale) {
+	const mods = []
+	const keyGroups = new Map()
+	await collectionMods.reduce(async (previous, mod) => {
+		await previous
+		const descriptions = Object.keys(mod.modDesc?.binds ?? {}).length !== 0 ? await getModKeybindDescriptions(mod, locale) : new Map()
+		appendModKeybindRows(mod, descriptions, profileActions, gameActionDescriptions, mods, keyGroups)
+	}, Promise.resolve())
+	return { keyGroups, mods }
+}
+
+function appendOtherProfileKeybinds(profileActions, collectionActionIDs, gameActionDescriptions, keyGroups) {
+	for ( const [action, bindings] of profileActions.entries() ) {
+		if ( collectionActionIDs.has(action) ) { continue }
+		for ( const binding of bindings ) {
+			const label = [binding.MODIFIER, binding.INPUT].filter(Boolean).join(' + ')
+			appendKeybindGroup(keyGroups, profileBindingSignature(binding), {
+				action,
+				binding : label,
+				category : 'Other saved action',
+				collectionMod : false,
+				description : gameActionDescriptions.get(action),
+				modName : 'Game/profile',
+				source : 'profile',
+			})
+		}
+	}
+}
+
+ipcMain.handle('keybind:collectionReport', async (_, collectKey) => {
+	await serveIPC.modCollect.renderBindConflict()
+	const collection = serveIPC.modCollect.getModCollection(collectKey)
+	if ( !collection ) { return { error : 'Collection not found.' } }
+	const gameVersion = Number(serveIPC.modCollect.getSafeNote(collectKey, 'version')) || Number(serveIPC.storeSet.get('game_version'))
+	const settingsPath = funcLib.prefs.verGet('game_settings', gameVersion)
+	const inputPath = settingsPath ? path.join(path.dirname(settingsPath), 'inputBinding.xml') : ''
+	const inputFileFound = Boolean(inputPath && fs.existsSync(inputPath))
+	const profile = inputFileFound ? await new inputBinds(inputPath).getInfo() : null
+	const profileActions = new Map()
+	for ( const actionBinding of profile?.actionbinding ?? [] ) {
+		const actionName = String(actionBinding?.$?.ACTION ?? '')
+		if ( actionName ) { profileActions.set(actionName, (actionBinding.binding ?? []).map((binding) => binding.$ ?? {})) }
+	}
+	const collectionMods = serveIPC.modCollect.getModListFromCollection(collectKey).filter((mod) => !mod.fileDetail?.isDisabled)
+	const collectionActionIDs = collectionMods.flatMap((mod) => Object.keys(mod.modDesc?.binds ?? {}))
+	const gameActionDescriptions = await loadGameActionDescriptions([...collectionActionIDs, ...profileActions.keys()], gameVersion)
+	const { keyGroups, mods } = await buildCollectionModKeybindRows(collectionMods, profileActions, gameActionDescriptions, serveIPC.l10n.currentLocale)
+	appendOtherProfileKeybinds(profileActions, new Set(mods.map((mod) => mod.action)), gameActionDescriptions, keyGroups)
+
+	const overlaps = [...keyGroups.entries()].filter(([, entries]) => entries.length > 1 && entries.some((entry) => entry.collectionMod)).map(([signature, entries]) => {
+		const fingerprint = crypto.createHash('sha256').update(`${gameVersion}|${signature}|${entries.map((item) => `${item.modName}:${item.action}`).sort().join('|')}`).digest('hex').slice(0, 20)
+		return { entries, fingerprint }
+	})
+	const intentional = serveIPC.storeSet.get('keybind_intentional_overlaps', {})
+	return {
+		collectionName : serveIPC.modCollect.mapCollectionToName(collectKey),
+		gameVersion,
+		inputFileFound,
+		profileLoaded : profile !== null,
+		mods,
+		overlaps : overlaps.map((group) => ({ ...group, intentional : intentional?.[collectKey]?.includes(group.fingerprint) ?? false })),
+	}
+})
+
+ipcMain.handle('keybind:setIntentional', (_, { collectKey, fingerprint, intentional }) => {
+	const saved = serveIPC.storeSet.get('keybind_intentional_overlaps', {})
+	const list = new Set(saved?.[collectKey] ?? [])
+	if ( intentional ) { list.add(fingerprint) } else { list.delete(fingerprint) }
+	saved[collectKey] = [...list]
+	serveIPC.storeSet.set('keybind_intentional_overlaps', saved)
+	return true
+})
+
 // MARK: version resolve
 ipcMain.on('dispatch:version', () => { serveIPC.windowLib.createNamedWindow('version') })
-ipcMain.on('dispatch:update', () => { serveIPC.windowLib.createNamedWindow('mod_management') })
+ipcMain.on('dispatch:update', () => { serveIPC.windowLib.createNamedWindow('update') })
 ipcMain.handle('update:list', async () => {
 	if ( serveIPC.isProcessing ) {
 		await new Promise((resolve) => { modQueueRunner.once('process-mods-done', resolve) })
@@ -5926,6 +8579,22 @@ ipcMain.handle('manifest:export', async (_, payload) => {
 		return { ok : false, error : err.message }
 	}
 })
+ipcMain.handle('manifest:driveStatus', () => googleDriveStatus())
+ipcMain.handle('manifest:driveLink', async () => {
+	try {
+		return { ...(await linkGoogleDrive()), ok : true }
+	} catch (err) {
+		return { ...googleDriveStatus(), ok : false, error : err.message }
+	}
+})
+ipcMain.handle('manifest:driveDisconnect', () => ({ ...disconnectGoogleDrive(), ok : true }))
+ipcMain.handle('manifest:driveOpenEdge', async (_, url) => {
+	try {
+		return await openGoogleDriveURLInEdge(url)
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
 ipcMain.handle('manifest:importFile', async () => {
 	try {
 		return await importCollectionManifestFromFile()
@@ -5936,6 +8605,13 @@ ipcMain.handle('manifest:importFile', async () => {
 ipcMain.handle('manifest:importClipboard', async () => {
 	try {
 		return await importCollectionManifestFromClipboard()
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
+ipcMain.handle('manifest:importText', async (_, rawText) => {
+	try {
+		return await importCollectionManifestFromText(rawText)
 	} catch (err) {
 		return { ok : false, error : err.message }
 	}
@@ -5953,7 +8629,408 @@ ipcMain.handle('history:clear', () => {
 	invalidateModLibrarySummary()
 	return { ok : true }
 })
-ipcMain.handle('vault:all', (_, payload = {}) => getModLibrarySummary(payload?.gameVersion))
+function directImportGameVersion(descVersion) {
+	// Match the descriptor ranges used by the collection scanner.
+	const ranges = [[4, 6, 11], [9, 16, 13], [20, 25, 15], [31, 39, 17], [40, 53, 19], [60, 85, 22], [90, Infinity, 25]]
+	const version = Number(descVersion)
+	return ranges.find(([min, max]) => version >= min && version <= max)?.[2] ?? null
+}
+
+function inspectDirectVaultImport(filePath) {
+	const { parsedMod } = validateModZipContents(filePath, { includeParsed : true })
+	const details = parsedMod.includeDetail
+	return {
+		author : parsedMod.modDesc.author,
+		fileName : path.basename(filePath),
+		gameVersion : directImportGameVersion(parsedMod.modDesc.descVersion),
+		modName : path.parse(filePath).name,
+		version : parsedMod.modDesc.version,
+		modIcon : parsedMod.modDesc.iconImage,
+		modTypes : detectVaultModTypes(parsedMod),
+		storeItems : parsedMod.modDesc.storeItems,
+		scriptFiles : parsedMod.modDesc.scriptFiles,
+		...equipmentSpecsFromIncludeDetail(details),
+		storeItemPreviews : storeItemPreviewsFromIncludeDetail(details),
+	}
+}
+
+async function resolveDirectVaultImport(source) {
+	if ( source.type === 'modhub' ) {
+		const result = await getModHubLatestUpdate(source.id)
+		if ( !result.ok || !result.hasDownload ) { throw new Error(result.error ?? 'No downloadable mod ZIP on this ModHub page.') }
+		return {
+			assets : [{ name : result.assetName, url : result.downloadURL }],
+			modHubID : source.id,
+			modHubReleased : result.released ?? null,
+			modHubScreenshots : result.screenshots ?? [],
+			name : result.assetName,
+			version : result.version,
+		}
+	}
+	const api = `https://api.github.com/repos/${source.owner}/${source.repo}/releases`
+	const headers = { Accept : 'application/vnd.github+json', 'User-Agent' : 'FS-Mod-Assistant' }
+	const readRelease = (url) => fetchWithTimeout(url, { headers }, async (response) => {
+		if ( response.status === 404 ) { return null }
+		if ( !response.ok ) { throw new Error(`GitHub returned ${response.status}. Retry later if the API limit was reached.`) }
+		return response.json()
+	})
+	let release = await readRelease(source.tag ? `${api}/tags/${encodeURIComponent(source.tag)}` : `${api}/latest`)
+	if ( release === null && !source.tag ) {
+		const releases = await readRelease(`${api}?per_page=30`)
+		release = releases?.find((entry) => !entry.draft) ?? null
+	}
+	if ( !release || release.draft ) { throw new Error('No published release found. Upload local mod ZIPs using From folder instead.') }
+	const assets = (release.assets ?? []).filter((asset) => typeof asset.name === 'string' && asset.name.toLowerCase().endsWith('.zip') && /^https:\/\/github\.com\//iu.test(asset.browser_download_url ?? ''))
+		.map((asset) => ({ name : asset.name, url : asset.browser_download_url }))
+	return { name : `${source.owner}/${source.repo}`, version : release.tag_name ?? '', detail : release.prerelease ? 'Prerelease' : '', assets }
+}
+
+async function downloadDirectVaultImport(asset, target, onSpeed = () => {}, externalSignal = null) {
+	const { Readable } = require('node:stream')
+	const url = new URL(asset.url)
+	if ( url.protocol !== 'https:' ) { throw new Error('Only HTTPS downloads are allowed.') }
+	const headers = { 'User-Agent' : 'FS-Mod-Assistant' }
+	if ( /^cdn\d+\.giants-software\.com$/iu.test(url.hostname) ) { headers.Referer = 'https://www.farming-simulator.com/' }
+	const controller = new AbortController()
+	const abortFromCaller = () => { controller.abort(externalSignal.reason ?? new Error('Download batch cancelled by the user.')) }
+	if ( externalSignal?.aborted ) { abortFromCaller() }
+	else { externalSignal?.addEventListener('abort', abortFromCaller, { once : true }) }
+	let idleTimer = null
+	const resetIdleTimeout = () => {
+		clearTimeout(idleTimer)
+		idleTimer = setTimeout(() => { controller.abort(new Error('ModHub download stalled: no data received for 2 minutes.')) }, 2 * 60 * 1000)
+		idleTimer.unref?.()
+	}
+	const totalTimer = setTimeout(() => { controller.abort(new Error('ModHub download exceeded the 60-minute limit.')) }, 60 * 60 * 1000)
+	totalTimer.unref?.()
+	let sampledBytes = 0
+	let sampledAt = performance.now()
+	const meter = new Transform({ transform(chunk, _encoding, callback) {
+		sampledBytes += chunk.length
+		resetIdleTimeout()
+		callback(null, chunk)
+	} })
+	const timer = setInterval(() => {
+		const now = performance.now()
+		onSpeed(sampledBytes * 1000 / Math.max(1, now - sampledAt))
+		sampledBytes = 0
+		sampledAt = now
+	}, 1000)
+	try {
+		resetIdleTimeout()
+		const response = await fetch(url, { headers, signal : controller.signal })
+		if ( !response.ok ) { throw new Error(`Download returned ${response.status}`) }
+		onSpeed(0)
+		await pipeline(Readable.fromWeb(response.body), meter, fs.createWriteStream(target, { flags : 'wx' }), { signal : controller.signal })
+	} catch (err) {
+		if ( controller.signal.aborted && controller.signal.reason instanceof Error ) { throw controller.signal.reason }
+		throw err
+	} finally {
+		clearTimeout(idleTimer)
+		clearTimeout(totalTimer)
+		clearInterval(timer)
+		externalSignal?.removeEventListener('abort', abortFromCaller)
+		onSpeed(null)
+	}
+}
+
+function hashDirectImportFile(filePath) {
+	return new Promise((resolve, reject) => {
+		const hash = crypto.createHash('sha256')
+		const stream = fs.createReadStream(filePath)
+		stream.on('error', reject)
+		stream.on('data', (chunk) => hash.update(chunk))
+		stream.on('end', () => resolve(hash.digest('hex')))
+	})
+}
+
+function directImportTimeoutSignal() {
+	return AbortSignal.timeout(30000)
+}
+
+async function closeDirectImportResponse(response) {
+	await response.body?.cancel().catch(() => {})
+}
+
+function directImportZIPSizeCache() {
+	const stored = serveIPC.storeModHubDownloads.get('zipSizes', {})
+	return typeof stored === 'object' && stored !== null && !Array.isArray(stored) ? stored : {}
+}
+
+function directImportCachedSize(cache, id, version) {
+	const cached = cache[id]
+	const age = Date.now() - Number(cached?.checkedAt)
+	if ( Number.isSafeInteger(cached?.bytes) && cached.bytes > 0 && cached.version === version && Number.isFinite(age) && age >= 0 && age < 7 * 24 * 60 * 60 * 1000 ) {
+		return { bytes : cached.bytes, source : 'cached' }
+	}
+	return null
+}
+
+function saveDirectImportZIPSize(cache, id, version, bytes) {
+	const updated = { ...cache, [id] : { bytes, checkedAt : Date.now(), version } }
+	const sorted = Object.entries(updated).sort((left, right) => Number(right[1]?.checkedAt ?? 0) - Number(left[1]?.checkedAt ?? 0)).slice(0, 10000)
+	serveIPC.storeModHubDownloads.set('zipSizes', Object.fromEntries(sorted))
+}
+
+function directImportResponseSize(response, ranged) {
+	const contentRange = response.headers.get('content-range')
+	const rangeTotal = /(?:\/|\*\/)(\d+)$/u.exec(contentRange ?? '')
+	const contentLength = Number(response.headers.get('content-length'))
+	if ( ranged && [206, 416].includes(response.status) && Number.isSafeInteger(Number(rangeTotal?.[1])) ) { return Number(rangeTotal[1]) }
+	return Number.isSafeInteger(contentLength) && contentLength > 0 ? contentLength : null
+}
+
+async function checkDirectImportZIPSize(url, headers, ranged) {
+	try {
+		const requestHeaders = ranged ? { ...headers, Range : 'bytes=0-0' } : headers
+		const response = await fetch(url, { headers : requestHeaders, method : ranged ? 'GET' : 'HEAD', signal : directImportTimeoutSignal() })
+		const accepted = response.ok || ranged && [206, 416].includes(response.status)
+		if ( !accepted ) {
+			const failure = `${ranged ? 'Range request' : 'HEAD'} returned HTTP ${response.status}`
+			await closeDirectImportResponse(response)
+			return { failure, size : null }
+		}
+		const size = directImportResponseSize(response, ranged)
+		await closeDirectImportResponse(response)
+		const failure = size === null ? ranged ? 'Range request succeeded but the server omitted Content-Range and file size' : 'HEAD succeeded but omitted the file size' : null
+		return { failure, size }
+	} catch (err) {
+		return { failure : err instanceof Error ? err.message : String(err), size : null }
+	}
+}
+
+async function measureDirectImportZIPSize(id, row = {}) {
+	const modHubID = String(id)
+	const version = String(row.modHubVersion ?? row.version ?? '')
+	const cache = directImportZIPSizeCache()
+	const cached = directImportCachedSize(cache, modHubID, version)
+	if ( cached !== null ) { return cached }
+	const resolved = await resolveDirectVaultImport({ id : modHubID, type : 'modhub' })
+	clearModHubListingUnavailable(modHubID)
+	const asset = resolved.assets?.[0]
+	if ( !asset?.url ) { throw new Error('ModHub did not provide a ZIP download link for this listing.') }
+	const url = new URL(asset.url)
+	if ( url.protocol !== 'https:' ) { throw new Error('ModHub returned a non-HTTPS download link; size check was blocked.') }
+	const headers = { 'User-Agent' : 'FS-Mod-Assistant', Referer : 'https://www.farming-simulator.com/' }
+	const head = await checkDirectImportZIPSize(url, headers, false)
+	if ( head.size !== null ) {
+		saveDirectImportZIPSize(cache, modHubID, version, head.size)
+		return { bytes : head.size, source : 'online' }
+	}
+	const ranged = await checkDirectImportZIPSize(url, headers, true)
+	if ( ranged.size !== null ) {
+		saveDirectImportZIPSize(cache, modHubID, version, ranged.size)
+		return { bytes : ranged.size, source : 'range request' }
+	}
+	throw new Error(`Could not read ZIP size. ${head.failure}; ${ranged.failure}.`)
+}
+
+let directImportRecordSnapshot = null
+let directImportModHubIDSnapshot = null
+const MODHUB_UNAVAILABLE_TTL_MS = 6 * 60 * 60 * 1000
+let directModHubUnavailableCache = null
+
+function modHubUnavailableCache() {
+	if ( directModHubUnavailableCache !== null ) { return directModHubUnavailableCache }
+	const stored = serveIPC.storeModHubDownloads.get('unavailableListings', {})
+	directModHubUnavailableCache = typeof stored === 'object' && stored !== null && !Array.isArray(stored) ? stored : {}
+	return directModHubUnavailableCache
+}
+
+function isModHubListingUnavailable(id) {
+	const key = String(id)
+	const cache = modHubUnavailableCache()
+	const entry = cache[key]
+	if ( !Number.isFinite(entry?.checkedAt) ) { return false }
+	const age = Date.now() - entry.checkedAt
+	if ( age >= 0 && age < MODHUB_UNAVAILABLE_TTL_MS ) { return true }
+	if ( Object.hasOwn(cache, key) ) {
+		delete cache[key]
+		serveIPC.storeModHubDownloads.set('unavailableListings', cache)
+	}
+	return false
+}
+
+function recordModHubListingUnavailable(id) {
+	const cache = modHubUnavailableCache()
+	cache[String(id)] = { checkedAt : Date.now() }
+	serveIPC.storeModHubDownloads.set('unavailableListings', cache)
+}
+
+function clearModHubListingUnavailable(id) {
+	const cache = modHubUnavailableCache()
+	if ( !Object.hasOwn(cache, String(id)) ) { return }
+	delete cache[String(id)]
+	serveIPC.storeModHubDownloads.set('unavailableListings', cache)
+}
+
+async function registerDirectVaultImport(filePath, metadata) {
+	const hash = await hashDirectImportFile(filePath)
+	const target = modLibraryFilePath(hash, metadata.fileName)
+	await fsPromise.mkdir(path.dirname(target), { recursive : true })
+	if ( fs.existsSync(target) ) {
+		if ( await hashDirectImportFile(target) !== hash ) { throw new Error('Existing Vault ZIP failed verification. Run Vault Health before retrying.') }
+	} else {
+		const partial = `${target}.${crypto.randomUUID()}.partial`
+		try {
+			await fsPromise.copyFile(filePath, partial, fs.constants.COPYFILE_EXCL)
+			if ( await hashDirectImportFile(partial) !== hash ) { throw new Error('Vault copy failed verification.') }
+			await fsPromise.rename(partial, target)
+		} finally { await fsPromise.rm(partial, { force : true }).catch(() => {}) }
+	}
+	const record = await registerModLibraryFile(filePath, metadata)
+	if ( directImportRecordSnapshot !== null ) { directImportRecordSnapshot[record.hash] = { filePath : record.libraryPath, size : record.size } }
+	if ( directImportModHubIDSnapshot !== null && metadata.modHubID !== null && typeof metadata.modHubID !== 'undefined' ) {
+		directImportModHubIDSnapshot.add(String(metadata.modHubID))
+	}
+	return record
+}
+
+const directVaultImports = new (require('./lib/vaultImportService').VaultImportService)({
+	begin : () => {
+		directImportRecordSnapshot = getRawStoredModLibraryRecords()
+		directImportModHubIDSnapshot = new Set(Object.values(directImportRecordSnapshot).flatMap((record) => safeModArray(record?.modHubIDs)))
+	},
+	download : downloadDirectVaultImport,
+	size : measureDirectImportZIPSize,
+	category : async (id) => {
+		const metadata = await fetchModHubMetadata(id)
+		return metadata?.categoryPath ?? []
+	},
+	end : () => { directImportRecordSnapshot = null; directImportModHubIDSnapshot = null },
+	exists : async (hash) => {
+		const record = directImportRecordSnapshot?.[hash]
+		if ( !record || typeof record.filePath !== 'string' ) { return false }
+		try {
+			const stat = await fsPromise.stat(record.filePath)
+			return stat.isFile() && stat.size === record.size
+		} catch { return false }
+	},
+	hash : hashDirectImportFile,
+	insideVault : (filePath) => isPathInsideFolder(filePath, modLibraryFolder()) || sameFileSystemPath(filePath, modLibraryFolder()),
+	hasModHubID : (id) => directImportModHubIDSnapshot?.has(String(id)) === true,
+	inspect : inspectDirectVaultImport,
+	register : registerDirectVaultImport,
+	resolve : resolveDirectVaultImport,
+	isModHubUnavailable : isModHubListingUnavailable,
+	recordModHubUnavailable : recordModHubListingUnavailable,
+	clearModHubUnavailable : clearModHubListingUnavailable,
+	root : modLibraryFolder,
+	temp : () => app.getPath('temp'),
+})
+
+const directImportProgress = (event) => (progress) => {
+	if ( !event.sender.isDestroyed() ) { event.sender.send('vault:importProgress', progress) } else { directVaultImports.cancel(event.sender.id) }
+}
+ipcMain.handle('vault:importFolder', async (event, payload = {}) => {
+	if ( directVaultImports.busy ) { throw new Error('An import is already running.') }
+	const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+		title : 'Import mods from folder', properties : ['openDirectory'],
+		defaultPath : serveIPC.storeSet.get('vaultImportFolder', app.getPath('downloads')),
+	})
+	if ( result.canceled ) { return null }
+	const folder = result.filePaths[0]
+	if ( isPathInsideFolder(folder, modLibraryFolder()) || sameFileSystemPath(folder, modLibraryFolder()) ) { throw new Error('Choose a downloads folder outside the managed Vault.') }
+	serveIPC.storeSet.set('vaultImportFolder', folder)
+	return withVaultMutation(() => directVaultImports.scan(event.sender.id, folder, payload.recursive === true, directImportProgress(event)), true)
+})
+ipcMain.handle('vault:importLinks', (event, text) => directVaultImports.resolve(event.sender.id, text, directImportProgress(event)))
+ipcMain.handle('vault:importRun', async (event, selected) => {
+	const result = await withVaultMutation(() => directVaultImports.run(event.sender.id, selected, directImportProgress(event)), true)
+	serveIPC.windowLib.sendToValidWindow('vault', 'vault:refresh')
+	return result
+})
+ipcMain.handle('vault:importCancel', (event) => { directVaultImports.cancel(event.sender.id) })
+ipcMain.handle('modhub-downloader:review', (event, text) => directVaultImports.resolve(
+	event.sender.id,
+	text,
+	(progress) => { if ( !event.sender.isDestroyed() ) { event.sender.send('modhub-downloader:progress', progress) } else { directVaultImports.cancel(event.sender.id) } },
+	{ concurrency : 1, maxLinks : 200, modhubOnly : true, skipExistingModHub : true, sourceLabel : 'ModHub links' }
+))
+const modHubDownloaderScanCancellations = new Set()
+ipcMain.handle('modhub-downloader:scan', async (event, gameVersion = '25') => {
+	const version = String(gameVersion)
+	if ( !['13', '15', '17', '19', '22', '25'].includes(version) ) { throw new Error('Choose a supported Farming Simulator version.') }
+	const owner = event.sender.id
+	modHubDownloaderScanCancellations.delete(owner)
+	let catalogueRefresh = { supported : false, updated : false, offline : false, results : {} }
+	if ( version === '22' || version === '25' ) {
+		if ( !event.sender.isDestroyed() ) { event.sender.send('modhub-downloader:progress', { completed : 0, total : 0, label : 'Refreshing the latest ModHub catalogue feed…' }) }
+		catalogueRefresh = { ...await funcLib.modHub.refresh(), supported : true }
+	}
+	if ( modHubDownloaderScanCancellations.has(owner) ) {
+		modHubDownloaderScanCancellations.delete(owner)
+		return { cancelled : true, rows : [], catalogueRefresh }
+	}
+	const listing = serveIPC.modCollect.modHubList?.mods ?? {}
+	const downloaderTags = getVaultTags()
+	const entries = Object.entries(listing).flatMap(([name, rawID]) => {
+		const match = /^FS(\d{2})_/iu.exec(name)
+		const id = Number(rawID)
+		if ( match === null || match[1] !== version || !Number.isSafeInteger(id) || id <= 0 ) { return [] }
+		const metadata = getCachedModHubMetadata(id)
+		const categoryPath = metadata?.categoryPath?.length > 0 ? metadata.categoryPath : (metadata?.category ?? '').split(/\s+-\s+|\s*>\s*/u).filter(Boolean)
+		return [{ categoryPath, customTags : downloaderTags[vaultNoteKey(name)]?.tags ?? [], game : `FS${version}`, id : String(id), name, version : serveIPC.modCollect.modHubVersionModHubId(id) ?? null }]
+	}).sort((left, right) => left.name.localeCompare(right.name))
+	const cachePath = version === '25' ? funcLib.modHub.path_25 : version === '22' ? funcLib.modHub.path_22 : null
+	let catalogUpdatedAt = null
+	if ( typeof cachePath === 'string' ) {
+		try { catalogUpdatedAt = fs.statSync(cachePath).mtime.toISOString() } catch { catalogUpdatedAt = null }
+	}
+	try {
+		const result = await directVaultImports.scanModHubCatalogue(
+			owner,
+			entries,
+			(progress) => { if ( !event.sender.isDestroyed() ) { event.sender.send('modhub-downloader:progress', progress) } else { directVaultImports.cancel(event.sender.id) } },
+			{ loadMissingTags : true }
+		)
+		return { ...result, catalogUpdatedAt, catalogueRefresh }
+	} finally { modHubDownloaderScanCancellations.delete(owner) }
+})
+ipcMain.handle('modhub-downloader:reports', () => serveIPC.storeModHubDownloads.get('runs', []))
+ipcMain.handle('modhub-downloader:size', (event, ids) => directVaultImports.estimateSelectedSize(event.sender.id, ids, (progress) => {
+	if ( !event.sender.isDestroyed() ) { event.sender.send('modhub-downloader:progress', progress) } else { directVaultImports.cancel(event.sender.id) }
+}))
+ipcMain.handle('modhub-downloader:concurrency', (event, limit) => directVaultImports.setDownloadLimit(event.sender.id, limit))
+ipcMain.handle('modhub-downloader:download', async (event, payload = {}) => {
+	const selected = Array.isArray(payload.selected) ? payload.selected : []
+	attachBackgroundCloseGuard('modhub_downloader', 'modhub-downloader:closeBlocked')
+	const result = await withVaultMutation(() => directVaultImports.run(
+		event.sender.id,
+		selected,
+		(progress) => { if ( !event.sender.isDestroyed() ) { event.sender.send('modhub-downloader:progress', progress) } else { directVaultImports.cancel(event.sender.id) } },
+		{ liveConcurrency : true, concurrency : payload.concurrency ?? 1, skipExistingModHub : true }
+	), true)
+	const selectedIDs = new Set(selected.map((entry) => entry?.id).filter((id) => typeof id === 'string'))
+	const report = {
+		completedAt : new Date().toISOString(),
+		game : typeof payload.gameVersion === 'string' ? `FS${payload.gameVersion}` : null,
+		items : result.rows.filter((row) => selectedIDs.has(row.id)).map((row) => ({
+			detail : row.detail ?? null,
+			fileName : row.assets?.[0]?.name ?? row.name,
+			modHubID : row.modHubID ?? null,
+			modName : row.name,
+			modHubVersion : row.modHubVersion ?? row.version ?? null,
+			zipVersion : row.version ?? null,
+			outcome : row.status === 'Ready' ? 'Not processed' : row.status,
+			url : row.source ?? null,
+		})),
+	}
+	const reports = serveIPC.storeModHubDownloads.get('runs', [])
+	serveIPC.storeModHubDownloads.set('runs', [report, ...reports].slice(0, 100))
+	serveIPC.windowLib.sendToValidWindow('vault', 'vault:refresh')
+	return { ...result, report }
+})
+ipcMain.handle('modhub-downloader:cancel', (event) => {
+	modHubDownloaderScanCancellations.add(event.sender.id)
+	directVaultImports.cancel(event.sender.id)
+})
+
+ipcMain.handle('vault:all', (_, payload = {}) => {
+	if ( payload?.force === true ) { invalidateModLibrarySummary() }
+	return getModLibrarySummary(payload?.gameVersion)
+})
+ipcMain.handle('vault:updateSourceURL', (_, payload = {}) => setSavedModSourceURL(payload.modName, payload.sourceURL))
 ipcMain.handle('vault:collections', () => getVaultCollections())
 
 function vaultUpdateMetadataSourceKey(payload = {}) {
@@ -5973,6 +9050,9 @@ function vaultUpdateScanMetadataRecord(payload = {}) {
 		modHubID       : Number.isInteger(payload.modHubID) ? payload.modHubID : null,
 		ok             : remote.ok === true,
 		released       : remote.released ?? null,
+		category       : remote.category ?? null,
+		categoryPath   : Array.isArray(remote.categoryPath) ? remote.categoryPath : [],
+		screenshots    : mergeModHubScreenshots([remote.screenshots ?? []]),
 		sourceType     : payload.sourceType ?? null,
 		sourceURL      : payload.sourceURL ?? remote.url ?? null,
 		url            : remote.url ?? payload.sourceURL ?? null,
@@ -6008,6 +9088,7 @@ function updateVaultScanMetadataBatch(updates = []) {
 	return { count, ok : true }
 }
 
+// eslint-disable-next-line complexity
 function applyVaultScanMetadataUpdate(records, payload = {}) {
 	const hashes = Array.isArray(payload.hashes) ? payload.hashes.filter((hash) => typeof hash === 'string' && hash !== '') : []
 	const sourceKey = vaultUpdateMetadataSourceKey(payload)
@@ -6023,6 +9104,12 @@ function applyVaultScanMetadataUpdate(records, payload = {}) {
 		if ( payload.sourceType === 'modhub' && scanMetadata.ok ) {
 			record.modHubIDs = uniqueCleanArray([...(record.modHubIDs ?? []), payload.modHubID === null || typeof payload.modHubID === 'undefined' ? null : payload.modHubID.toString()])
 			record.modHubReleasedDates = uniqueCleanArray([...(record.modHubReleasedDates ?? []), scanMetadata.released])
+			if ( typeof scanMetadata.category === 'string' && scanMetadata.category !== '' ) {
+				record.modHubCategories = uniqueCleanArray([...(record.modHubCategories ?? []), scanMetadata.category])
+			}
+			const categoryPath = Array.isArray(scanMetadata.categoryPath) ? scanMetadata.categoryPath.join(' > ') : ''
+			if ( categoryPath !== '' ) { record.modHubCategoryPaths = uniqueCleanArray([...(record.modHubCategoryPaths ?? []), categoryPath]) }
+			record.modHubScreenshots = mergeModHubScreenshots([record.modHubScreenshots ?? [], scanMetadata.screenshots ?? []])
 			record.modHubVersions = uniqueCleanArray([...(record.modHubVersions ?? []), scanMetadata.version])
 		}
 		count++
@@ -6030,7 +9117,10 @@ function applyVaultScanMetadataUpdate(records, payload = {}) {
 	return count
 }
 
-ipcMain.handle('vault:updateScanMetadata', (_, payload) => updateVaultScanMetadata(payload))
+ipcMain.handle('vault:updateScanMetadata', (_, payload) => {
+	flushUpdateMetadataCache()
+	return updateVaultScanMetadata(payload)
+})
 
 function decorateVaultUpdateDownloadResult(download, result) {
 	return {
@@ -6088,21 +9178,93 @@ function vaultUpdateDownloadBatchResult(results) {
 	}
 }
 
-ipcMain.handle('vault:updateDownloadSelected', async (_, downloads) => {
+ipcMain.handle('vault:updateDownloadSelected', async (event, downloads) => {
 	try {
 		if ( !Array.isArray(downloads) || downloads.length === 0 ) {
 			return { ok : false, error : 'No downloadable Vault updates were selected.' }
 		}
 		const results = []
-		for ( const download of downloads ) {
+		const startedAt = Date.now()
+		for ( const [index, download] of downloads.entries() ) {
+			if ( !event.sender.isDestroyed() ) {
+				event.sender.send('vault:updateTaskProgress', {
+					current : index,
+					modName : download.modName,
+					phase : 'downloading',
+					state : 'starting',
+					total : downloads.length,
+				})
+			}
 			// eslint-disable-next-line no-await-in-loop
-			results.push(await downloadVaultUpdateWithResult(download))
+			const result = await downloadVaultUpdateWithResult(download)
+			results.push(result)
+			if ( !event.sender.isDestroyed() ) {
+				const current = index + 1
+				const elapsedMS = Date.now() - startedAt
+				event.sender.send('vault:updateTaskProgress', {
+					current,
+					elapsedMS,
+					modName : download.modName,
+					phase : 'downloading',
+					state : result.ok ? 'complete' : 'failed',
+					total : downloads.length,
+				})
+			}
 		}
 		invalidateModLibrarySummary()
 		return vaultUpdateDownloadBatchResult(results)
 	} catch (err) {
 		return { ok : false, error : err.message }
 	}
+})
+ipcMain.handle('vault:prepareCollectionsForUpdateScan', async (event) => {
+	if ( !serveIPC.isFoldersDirty ) { return { changed : false } }
+	return withVaultMutation(async () => {
+		if ( !serveIPC.isFoldersDirty ) { return { changed : false } }
+		sendVaultUpdateTaskProgress(event, {
+			current : 0,
+			message : 'Collection folder changes are pending. Rescanning all tracked collections before checking updates.',
+			modName : 'Refreshing tracked collection folders',
+			phase : 'collections',
+			state : 'working',
+			total : 1,
+		})
+		await processModFoldersAndWait()
+		sendVaultUpdateTaskProgress(event, {
+			current : 1,
+			message : 'Folder scan complete. Adding all tracked collection mods to the Vault before checking update sources.',
+			modName : 'Tracked collection folders refreshed',
+			phase : 'collections',
+			state : 'complete',
+			total : 1,
+		})
+		const importResult = await importCollectionsToVault((progress) => {
+			sendVaultUpdateTaskProgress(event, {
+				current : progress.current,
+				message : 'Importing all eligible ZIP mods from tracked collections into the Vault.',
+				modName : `Adding collection mods to the Vault (${progress.label})`,
+				phase : 'collections',
+				state : 'working',
+				total : progress.total,
+			})
+		})
+		sendVaultUpdateTaskProgress(event, {
+			current : importResult.scanned,
+			message : 'Collection refresh complete. Preparing the Vault update scan.',
+			modName : 'Collection mods added to Vault',
+			phase : 'collections',
+			state : 'complete',
+			total : importResult.scanned,
+		})
+		return {
+			changed : true,
+			collections : serveIPC.modCollect.collections.size,
+			imported : importResult.imported,
+			errors : importResult.errors.length,
+			scanned : importResult.scanned,
+			skipped : importResult.skipped,
+		}
+	}, true)
 })
 ipcMain.handle('vault:copyPreview', async (_, payload) => {
 	try {
@@ -6111,9 +9273,61 @@ ipcMain.handle('vault:copyPreview', async (_, payload) => {
 		return { ok : false, error : err.message }
 	}
 })
+ipcMain.on('vault:setBusy', (event, busy) => {
+	if ( busy === true ) {
+		vaultWindowBusy.add(event.sender.id)
+		return
+	}
+	vaultWindowBusy.delete(event.sender.id)
+})
+ipcMain.handle('vault:copyBatchToCollection', async (event, payload) => {
+	try {
+		const progressCallback = (progress) => {
+			if ( event.sender.isDestroyed() ) { return }
+			event.sender.send('vault:progress', {
+				...progress,
+				operation : 'copyBatchToCollection',
+			})
+		}
+		return await copyVaultRecordsToCollectionBatch({
+			...payload,
+			progressCallback,
+		})
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
 ipcMain.handle('vault:copyToCollection', async (_, payload) => {
 	try {
 		return await copyVaultRecordToCollection(payload)
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
+ipcMain.handle('vault:exportRecoveryManifest', async (event) => {
+	try {
+		return await exportVaultRecoveryManifest(event)
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
+ipcMain.handle('vault:backupWithoutAutomaticSource', async (event) => {
+	try {
+		return await backupVaultModsWithoutAutomaticSource(event)
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
+ipcMain.handle('vault:importRecoveryManifest', async (event) => {
+	try {
+		return await importVaultRecoveryManifest(event)
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
+ipcMain.handle('vault:finishDeferredCopyScan', (_, payload) => {
+	try {
+		return finishDeferredVaultCollectionCopyScan(payload)
 	} catch (err) {
 		return { ok : false, error : err.message }
 	}
@@ -6146,7 +9360,7 @@ ipcMain.handle('vault:moveFolder', async (event) => {
 	try {
 		return await moveModLibraryFolder((progress) => {
 			if ( !event.sender.isDestroyed() ) { event.sender.send('vault:progress', { operation : 'moveFolder', ...progress }) }
-		})
+		}, null, BrowserWindow.fromWebContents(event.sender))
 	} catch (err) {
 		return { ok : false, error : err.message }
 	}
@@ -6167,9 +9381,14 @@ ipcMain.handle('vault:openDetail', (_, payload) => {
 	openDetailWindow(detailTarget, 'vault')
 	return { ok : true }
 })
-ipcMain.handle('vault:refreshModHub', (event) => refreshVaultModHubMetadata((progress) => {
-	if ( !event.sender.isDestroyed() ) { event.sender.send('vault:progress', { operation : 'refreshModHub', ...progress }) }
-}))
+ipcMain.handle('vault:refreshModHub', (event) => {
+	const senderID = event.sender.id
+	vaultModHubRefreshCancellations.delete(senderID)
+	return refreshVaultModHubMetadata((progress) => {
+		if ( !event.sender.isDestroyed() ) { event.sender.send('vault:progress', { operation : 'refreshModHub', ...progress }) }
+	}, () => vaultModHubRefreshCancellations.has(senderID)).finally(() => vaultModHubRefreshCancellations.delete(senderID))
+})
+ipcMain.on('vault:cancelRefreshModHub', (event) => { vaultModHubRefreshCancellations.add(event.sender.id) })
 ipcMain.handle('vault:saveNote', async (_, payload) => {
 	try {
 		return { ok : true, ...saveVaultNote(payload) }
@@ -6282,7 +9501,31 @@ ipcMain.handle('update:rollbackLatest', async (_, update) => {
 		return { ok : false, error : err.message }
 	}
 })
+ipcMain.handle('update:vaultAvailability', (_, updates) => {
+	try {
+		if ( !Array.isArray(updates) ) { return [] }
+		return updates.map((update) => {
+			const cached = findCachedModLibraryFile({
+				modName   : update?.modName,
+				sourceURL : update?.sourceURL ?? null,
+				version   : update?.version,
+			})
+			return {
+				hash      : cached?.hash ?? null,
+				inVault  : cached !== null,
+				modName   : typeof update?.modName === 'string' ? update.modName : '',
+				sourceType : update?.sourceType ?? null,
+				vaultFileName : cached?.fileName ?? null,
+				version   : typeof update?.version === 'string' ? update.version : '',
+			}
+		})
+	} catch (err) {
+		return { ok : false, error : err.message }
+	}
+})
 ipcMain.handle('update:downloadApplySelected', async (_, downloads) => {
+	const results = []
+	let failedDownloadIndex = null
 	try {
 		if ( !Array.isArray(downloads) || downloads.length === 0 ) {
 			return { ok : false, error : 'No downloadable updates selected' }
@@ -6293,7 +9536,10 @@ ipcMain.handle('update:downloadApplySelected', async (_, downloads) => {
 
 		const updateCount = await downloads.reduce(async (previousCount, download) => {
 			const count = await previousCount
-			const updateResult = await downloadAndApplyUpdate(download)
+			failedDownloadIndex = count
+			const updateResult = await downloadToVaultAndApplyUpdate(download)
+			results.push({ ...download, collectionName : updateResult.collectionName, ok : true, vaultFileName : updateResult.vaultFileName, vaultFirst : true })
+			failedDownloadIndex = null
 			addCollectionHistoryEntry({
 				action           : 'update_applied',
 				backupHash       : updateResult.backupHash,
@@ -6302,13 +9548,13 @@ ipcMain.handle('update:downloadApplySelected', async (_, downloads) => {
 				currentHash      : updateResult.currentHash,
 				currentLibraryPath : updateResult.currentLibraryPath,
 				currentVersion   : download.version ?? null,
-				fileName         : download.fileName,
+				fileName         : updateResult.fileName ?? download.fileName,
 				integrityChecked : true,
 				integrityVersion : updateResult.integrityVersion ?? download.version ?? null,
 				modName          : download.modName,
 				previousVersion  : updateResult.previousVersion ?? null,
-				replacedExisting : updateResult.backupPath !== null,
-				source           : updateResult.usedCache ? `${updateSourceTypeLabel(download.sourceType)} cache` : updateSourceTypeLabel(download.sourceType),
+				replacedExisting : updateResult.replacedExisting ?? updateResult.backupPath !== null,
+				source           : `Vault (${updateResult.sourceLabel ?? updateSourceTypeLabel(download.sourceType)}${updateResult.vaultReused === true ? ' cached' : ''})`,
 				sourceURL        : download.sourceURL,
 				stagedPath       : null,
 				targetPath       : updateResult.targetPath,
@@ -6318,9 +9564,16 @@ ipcMain.handle('update:downloadApplySelected', async (_, downloads) => {
 
 		funcLib.general.toggleFolderDirty()
 		await processModFoldersAndWait()
-		return { count : updateCount, ok : true }
+		return { count : updateCount, ok : true, results }
 	} catch (err) {
-		return { ok : false, error : err.message }
+		const count = results.length
+		if ( Array.isArray(downloads) ) {
+			for ( const [index, download] of downloads.slice(count).entries() ) {
+				const failed = index + count === failedDownloadIndex
+				results.push({ ...download, ok : false, skipped : !failed, error : failed ? err.message : 'Not attempted because the update run stopped after an error.' })
+			}
+		}
+		return { count, ok : false, error : err.message, results }
 	}
 })
 ipcMain.on('dispatch:resolve', (_, key) => { serveIPC.windowLib.createNamedWindow('resolve', { shortName : key }) })
@@ -6330,7 +9583,7 @@ ipcMain.on('debug:log', (_e, level, process, ...args) => { serveIPC.log[level](p
 ipcMain.handle('debug:all', () => serveIPC.log.htmlLog )
 ipcMain.on('dispatch:debug', () => {
 	serveIPC.isDebugDanger = false
-	serveIPC.windowLib.createNamedWindow('debug')
+	serveIPC.windowLib.createNamedWindow('gamelog', { view : 'assistant' })
 })
 
 // MARK: misc window.
@@ -6340,7 +9593,8 @@ ipcMain.on('select:withText', (_, id, txt) => {
 	serveIPC.windowLib.sendAndFocusValid('main', 'select:withText', id, txt)
 })
 ipcMain.on('dispatch:game', ()         => { funcLib.gameLauncher() })
-ipcMain.on('dispatch:help', ()         => { shell.openExternal('https://fsgmodding.github.io/FSG_Mod_Assistant/') })
+ipcMain.on('dispatch:about', ()        => { serveIPC.windowLib.createNamedWindow('about') })
+ipcMain.on('dispatch:help', ()         => { serveIPC.windowLib.createNamedWindow('about') })
 ipcMain.on('main:openReleasePage', () => {
 	const appVersion = app.getVersion().toString()
 	const releaseTag = appVersion.startsWith('v') ? appVersion : `v${appVersion}`
@@ -6348,7 +9602,40 @@ ipcMain.on('main:openReleasePage', () => {
 })
 ipcMain.on('win:clipboard', (_, value) => clipboard.writeText(value, 'selection') )
 ipcMain.on('win:openURL',   (_, url)   => { shell.openExternal(url) })
-ipcMain.on('win:close',     (e)        => { BrowserWindow.fromWebContents(e.sender).close() })
+ipcMain.on('win:close',     (e)        => {
+	const targetWindow = BrowserWindow.fromWebContents(e.sender)
+	if ( targetWindow === null ) { return }
+	const blockers = activeCloseBlockers()
+	if ( blockers.length !== 0 ) {
+		const winName = namedWindowFromWebContents(e.sender)
+		if ( winName === 'vault' ) {
+			showBackgroundCloseBlockedWarning(targetWindow, 'vault', 'vault:closeBlocked', blockers)
+			return
+		}
+		if ( winName === 'main' ) {
+			showCloseBlockedWarning(blockers)
+			return
+		}
+	}
+	targetWindow.close()
+})
+ipcMain.handle('app:closeAnyway', () => {
+	closeAppAnyway = true
+	if ( serveIPC.windowLib.isValid('main') ) {
+		serveIPC.windowLib.win.main.close()
+	} else {
+		app.quit()
+	}
+	return true
+})
+ipcMain.handle('app:confirmResponse', (_, payload) => {
+	const requestID = typeof payload?.id === 'string' ? payload.id : ''
+	const resolve = appConfirmRequests.get(requestID)
+	if ( typeof resolve !== 'function' ) { return false }
+	appConfirmRequests.delete(requestID)
+	resolve(payload.confirmed === true)
+	return true
+})
 
 ipcMain.on('main:minimizeToTray',   () => { serveIPC.windowLib.sendToTray() })
 ipcMain.on('main:runUpdateInstall', () => {
@@ -6427,7 +9714,14 @@ function refreshUpdateList() {
 
 
 // MARK: FILE OPS
-ipcMain.handle('file:operation', async (_, operations) => funcLib.fileOperation.process(operations))
+ipcMain.handle('file:operation', async (event, payload) => {
+	const operations = Array.isArray(payload) ? payload : payload?.operations
+	const operationId = Array.isArray(payload) ? null : payload?.operationId ?? null
+	return funcLib.fileOperation.process(operations, (progress) => {
+		if ( event.sender.isDestroyed() ) { return }
+		event.sender.send('files:batchStatus', { operationId, ...progress })
+	})
+})
 
 
 // MARK: run scan
@@ -6547,7 +9841,23 @@ modQueueRunner.on('process-mods-done', () => {
 })
 
 // MARK: APP START
+function configureModHubImageRequests(targetSession) {
+	targetSession.webRequest.onBeforeSendHeaders({ urls : ['https://*.giants-software.com/modHub/storage/*'] }, (details, callback) => {
+		const headers = { ...details.requestHeaders }
+		const url = new URL(details.url)
+		// The official CDN rejects embedded screenshots without the ModHub referrer.
+		if ( details.resourceType === 'image' && /^cdn\d+\.giants-software\.com$/iu.test(url.hostname) ) {
+			for ( const name of Object.keys(headers) ) {
+				if ( name.toLowerCase() === 'referer' ) { delete headers[name] }
+			}
+			headers.Referer = 'https://www.farming-simulator.com/'
+		}
+		callback({ requestHeaders : headers })
+	})
+}
+
 app.whenReady().then(() => {
+	configureModHubImageRequests(session.defaultSession)
 	if ( gotTheLock ) {
 		logPerformanceDuration('Electron app ready', appStartupStartedAt)
 		if ( serveIPC.storeSet.has('force_lang') && serveIPC.storeSet.get('lock_lang', false) ) {
@@ -6608,10 +9918,12 @@ app.whenReady().then(() => {
 			serveIPC.interval.gamePoll = setInterval(() => { funcLib.general.pollGame() }, 15e3)
 
 		})
+		serveIPC.windowLib.win.main.on('close', guardMainWindowClose)
 
-		serveIPC.log.on('logAdded', (level, item) => { serveIPC.windowLib.sendToValidWindow('debug', 'debug:item', level, item) })
+		serveIPC.log.on('logAdded', (level, item) => { serveIPC.windowLib.sendToValidWindow('gamelog', 'debug:item', level, item) })
 
 		app.on('quit',     () => {
+			flushUpdateMetadataCache()
 			if ( serveIPC.windowLib.tray ) { serveIPC.windowLib.tray.destroy() }
 			if ( serveIPC.watch.log ) { serveIPC.watch.log.close() }
 		})

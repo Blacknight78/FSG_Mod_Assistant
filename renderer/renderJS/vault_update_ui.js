@@ -1,7 +1,12 @@
-/* global DATA, bootstrap */
+/* global DATA, UpdateCandidateModel, bootstrap */
 
 let candidates = []
 let noSourceRecords = []
+let selectedNoSourceRecord = null
+let noSourceSaveFeedbackTimer = null
+let updateIgnoreMods = []
+let updaterTaskStartedAt = 0
+let localSourceSaveModName = null
 let selectedKeys = new Set()
 let isBusy = false
 let isRemoteCheckRunning = false
@@ -13,6 +18,7 @@ let lastSkippedCount = 0
 const selectedAutoTagKeys = new Set()
 const selectedCustomTags = new Set()
 const autoTagLabels = new Map()
+const autoTagParentKeys = new Map()
 const REMOTE_CHECK_CONCURRENCY = 12
 const UPDATE_IGNORE_TAG = 'ignore updates'
 const PACKAGE_MISMATCH_STORAGE_KEY = 'fsg.vaultUpdatePackageMismatches.v1'
@@ -20,54 +26,105 @@ const UPDATE_PROFILE_STORAGE_KEY = 'fsg.vaultUpdateProfiles.v1'
 
 const byID = (id) => document.getElementById(id)
 
-function versionParts(value) {
-	return String(value ?? '')
-		.replace(/^v/iu, '')
-		.split(/[^0-9]+/u)
-		.filter((part) => part.length !== 0)
-		.map(Number)
-}
-
-function compareVersions(left, right) {
-	const leftParts = versionParts(left)
-	const rightParts = versionParts(right)
-	const length = Math.max(leftParts.length, rightParts.length)
-
-	for ( let index = 0; index < length; index++ ) {
-		const difference = (leftParts[index] ?? 0) - (rightParts[index] ?? 0)
-		if ( difference !== 0 ) { return difference }
+async function checkVaultUpdateSource(group, force, catalogueVersions, cachedPageVersions) {
+	if ( group.sourceType === 'modhub' && group.isModHubPrefab ) {
+		return {
+			catalogueDetailLookup : false,
+			remote : {
+				category : group.modHubCategory ?? 'Prefab',
+				checkDiagnostics : { cache : 'prefab', durationMS : 0, http403or429 : 0, httpErrors : 0, parseMS : 0, requestMS : 0, requests : 0, requestTimeouts : 0 },
+				hasDownload : false,
+				modHubID : group.modHubID,
+				ok : true,
+				source : 'modhub',
+				url : group.sourceURL,
+				version : null,
+			},
+		}
 	}
-	return 0
+	if ( group.sourceType === 'modhub' && !force ) {
+		const catalogueVersion = catalogueVersions[group.modHubID]
+		const cachedPageVersion = cachedPageVersions[group.modHubID]
+		const knownModHubVersion = newestVersion([catalogueVersion, cachedPageVersion])
+		const catalogueComparison = compareCatalogueVersion(group.localVersions, knownModHubVersion)
+		if ( catalogueComparison !== null && !catalogueComparison.needsDetails ) {
+			return {
+				catalogueDetailLookup : false,
+				remote : {
+					checkDiagnostics : { cache : 'catalogue', durationMS : 0, http403or429 : 0, httpErrors : 0, parseMS : 0, requestMS : 0, requests : 0, requestTimeouts : 0 },
+					hasDownload : false,
+					modHubID : group.modHubID,
+					ok : true,
+					source : 'modhub',
+					url : group.sourceURL,
+					version : knownModHubVersion,
+				},
+			}
+		}
+		if ( catalogueComparison !== null ) {
+			let details
+			try {
+				details = await window.vault_update_IPC.getModHub(group.modHubID, true)
+			} catch (err) {
+				details = { error : err.message, ok : false }
+			}
+			if ( details.ok === true ) {
+				const latestKnownVersion = newestVersion([catalogueVersion, cachedPageVersion, details.version])
+				const cachedOrCatalogueIsNewer = typeof details.version === 'string' &&
+					compareVersions(latestKnownVersion, details.version) > 0
+				return {
+					catalogueDetailLookup : true,
+					remote : cachedOrCatalogueIsNewer
+						? { ...details, catalogueVersion, pageVersion : details.version, version : latestKnownVersion }
+						: details,
+				}
+			}
+			return {
+				catalogueDetailLookup : true,
+				remote : {
+					checkDiagnostics : { ...details.checkDiagnostics, cache : 'catalogue-fallback' },
+					detailError : details.error ?? 'ModHub page details were unavailable.',
+					detailsUnavailable : true,
+					hasDownload : false,
+					modHubID : group.modHubID,
+					ok : true,
+					source : 'modhub',
+					url : group.sourceURL,
+					version : knownModHubVersion,
+				},
+			}
+		}
+	}
+
+	const remote = await (group.sourceType === 'modhub'
+		? window.vault_update_IPC.getModHub(group.modHubID, force)
+		: window.vault_update_IPC.getGitHub(group.sourceURL, force))
+	return { catalogueDetailLookup : false, remote }
 }
 
-function newestVersion(versions) {
-	return [...new Set((versions ?? []).filter((value) => typeof value === 'string' && value.length !== 0))]
-		.sort((left, right) => compareVersions(right, left))[0] ?? 'unknown'
-}
-
-function sourceLabel(sourceType) {
-	return sourceType === 'modhub' ? 'ModHub' : 'GitHub'
-}
-
-function modHubReleasedLabel(value) {
-	const released = typeof value === 'string' ? value.trim() : ''
-	return released === '' ? 'not recorded' : released
-}
+const {
+	applyVaultReviewState,
+	candidateStateCounts,
+	candidateGroupKey,
+	candidateUpdateState,
+	compareCatalogueVersion,
+	compareVersions,
+	modHubReleasedLabel,
+	newestVersion,
+	packageMismatchMessage,
+	reviewReasonLabels,
+	sourcesForVaultRecord,
+	sourceTypeLabel : sourceLabel,
+	stateSummaryText,
+	vaultRemoteDecision,
+} = UpdateCandidateModel
 
 function sourceBadgeLabel(candidate) {
+	if ( candidate.isModHubPrefab ) { return 'ModHub prefab' }
 	if ( candidate.sourceType === 'modhub' ) { return 'ModHub update' }
 	if ( candidate.sourceType === 'github' && candidate.downloadSource === 'repositoryFile' ) { return 'GitHub repository ZIP' }
 	if ( candidate.sourceType === 'github' ) { return 'GitHub release' }
 	return `${sourceLabel(candidate.sourceType)} source`
-}
-
-const REVIEW_REASON_LABELS = {
-	manualOnly       : 'manual download only',
-	missingModHubDate : 'ModHub release date not recorded',
-	packageMismatch  : 'downloaded package version does not match source version',
-	repositoryZip    : 'repository ZIP instead of release asset',
-	sourceMismatch   : 'source mismatch risk',
-	versionUnclear   : 'version comparison unclear',
 }
 
 function packageMismatchStates() {
@@ -89,86 +146,22 @@ function packageMismatchKey(candidate) {
 }
 
 function applyPackageMismatchState(candidate) {
+	if ( candidate.isModHubPrefab ) {
+		candidate.packageMismatch = null
+		return candidate
+	}
 	const key = packageMismatchKey(candidate)
 	candidate.packageMismatch = key === '' ? null : packageMismatchStates()[key] ?? null
 	return candidate
 }
 
 function updateCandidateReviewState(candidate) {
-	candidate.reviewReasons = reviewReasons(candidate)
-	candidate.needsReview = candidate.reviewReasons.length !== 0
-}
-
-function sourceMismatchRisk(candidate) {
-	const assetName = canonicalVaultModName(candidate.assetName ?? candidate.fileName ?? '')
-	const modName = canonicalVaultModName(candidate.modName ?? '')
-	if ( assetName === '' || modName === '' ) { return false }
-	return !assetName.toLocaleLowerCase().includes(modName.toLocaleLowerCase()) &&
-		!modName.toLocaleLowerCase().includes(assetName.toLocaleLowerCase())
-}
-
-function reviewReasons(candidate) {
-	const reasons = []
-	if ( candidate.packageMismatch !== null && typeof candidate.packageMismatch === 'object' ) {
-		reasons.push('packageMismatch')
-	}
-	if ( candidate.downloadURL === null ) {
-		reasons.push('manualOnly')
-	}
-	if ( candidate.sourceType === 'modhub' && modHubReleasedLabel(candidate.modHubReleased) === 'not recorded' ) {
-		reasons.push('missingModHubDate')
-	}
-	if ( candidate.sourceType === 'github' && candidate.downloadSource === 'repositoryFile' ) {
-		reasons.push('repositoryZip')
-	}
-	if ( candidate.localVersion === 'unknown' || compareVersions(candidate.remoteVersion, candidate.localVersion) === 0 ) {
-		reasons.push('versionUnclear')
-	}
-	if ( sourceMismatchRisk(candidate) ) {
-		reasons.push('sourceMismatch')
-	}
-	return reasons
+	applyVaultReviewState(candidate, { normalizeModName : canonicalVaultModName })
 }
 
 function reviewNoteText(reasons) {
 	if ( reasons.length === 0 ) { return '' }
-	return `Needs review: ${reasons.map((reason) => REVIEW_REASON_LABELS[reason] ?? reason).join(', ')}`
-}
-
-function candidateUpdateState(candidate) {
-	if ( candidate.packageMismatch !== null && typeof candidate.packageMismatch === 'object' ) { return 'packageMismatch' }
-	if ( candidate.downloadURL === null ) { return 'manual' }
-	if ( candidate.needsReview === true ) { return 'review' }
-	return 'ready'
-}
-
-function candidateStateCounts(items) {
-	const counts = {
-		manual          : 0,
-		packageMismatch : 0,
-		ready           : 0,
-		review          : 0,
-	}
-	for ( const candidate of items ) {
-		counts[candidateUpdateState(candidate)] += 1
-	}
-	return counts
-}
-
-function stateSummaryText(items) {
-	const counts = candidateStateCounts(items)
-	const parts = [
-		`Visible updates: ${items.length}`,
-		`ready: ${counts.ready}`,
-		`needs review: ${counts.review}`,
-		`manual only: ${counts.manual}`,
-		`package mismatch: ${counts.packageMismatch}`,
-	]
-	return `${parts.join(' | ')}.`
-}
-
-function packageMismatchMessage(mismatch, fallbackExpectedVersion = 'unknown') {
-	return `Remote package mismatch: the source site says version ${mismatch?.expectedVersion ?? fallbackExpectedVersion}, but its downloaded ZIP reports ${mismatch?.downloadedVersion ?? 'unknown'}. This is a remote package/version-label problem, not an issue with your local Vault mod.`
+	return `Needs review: ${reviewReasonLabels(reasons).join(', ')}`
 }
 
 function dateTimeValue(value) {
@@ -359,6 +352,7 @@ function clearVaultUpdateFilters() {
 	byID('vaultUpdateCollectionFilter').value = ''
 	byID('vaultUpdateSortFilter').value = 'name-asc'
 	byID('vaultUpdateStateFilter').value = ''
+	byID('vaultUpdateSearch').value = ''
 	byID('vaultIncludeIgnoredUpdates').checked = false
 	byID('vaultNeedsReviewOnly').checked = false
 	for ( const filter of document.querySelectorAll('.vault-review-reason-filter') ) {
@@ -374,13 +368,33 @@ function clearVaultUpdateFilters() {
 function visibleCandidates() {
 	const needsReviewOnly = byID('vaultNeedsReviewOnly')?.checked === true
 	const stateFilter = byID('vaultUpdateStateFilter')?.value ?? ''
+	const searchText = byID('vaultUpdateSearch')?.value.trim().toLocaleLowerCase() ?? ''
 	const selectedReasons = selectedReviewReasons()
 	return candidates.filter((candidate) => {
+		if ( searchText !== '' && !candidateSearchText(candidate).includes(searchText) ) { return false }
 		if ( stateFilter !== '' && candidateUpdateState(candidate) !== stateFilter ) { return false }
-		if ( !needsReviewOnly ) { return true }
-		if ( candidate.needsReview !== true ) { return false }
-		return selectedReasons.length === 0 || selectedReasons.some((reason) => candidate.reviewReasons.includes(reason))
+		if ( needsReviewOnly ) {
+			if ( candidate.needsReview !== true ) { return false }
+			if ( selectedReasons.length !== 0 && !selectedReasons.some((reason) => candidate.reviewReasons.includes(reason)) ) { return false }
+		}
+		return true
 	})
+}
+
+function candidateSearchText(candidate) {
+	return [
+		candidate.assetName,
+		candidate.autoTags?.map((tag) => tag.label).join(' '),
+		candidate.fileName,
+		candidate.localVersion,
+		candidate.modHubCategory,
+		candidate.modName,
+		candidate.pageURL,
+		candidate.remoteVersion,
+		candidate.sourceType,
+		candidate.sourceURL,
+		candidate.tags?.join(' '),
+	].filter((value) => typeof value === 'string').join(' ').toLocaleLowerCase()
 }
 
 function selectedCandidates() {
@@ -391,7 +405,8 @@ function selectedCandidates() {
 function syncSelectionCheckboxes() {
 	for ( const checkbox of document.querySelectorAll('.vault-update-select-checkbox') ) {
 		checkbox.checked = selectedKeys.has(checkbox.dataset.candidateKey ?? '')
-		checkbox.disabled = isBusy
+		const candidate = candidates.find((item) => item.key === checkbox.dataset.candidateKey)
+		checkbox.disabled = isBusy || candidate?.isModHubPrefab === true
 	}
 }
 
@@ -405,6 +420,7 @@ function applyNeedsReviewFilter() {
 	for ( const card of document.querySelectorAll('.vault-update-card') ) {
 		card.classList.toggle('d-none', !visibleKeys.has(card.dataset.candidateKey ?? ''))
 	}
+	byID('vaultUpdateSearchNoMatches').classList.toggle('d-none', candidates.length === 0 || visibleKeys.size !== 0)
 	updateSelectionText()
 }
 
@@ -418,6 +434,7 @@ function setBusy(value, label = '') {
 	byID('vaultUpdateProfileName').disabled = value
 	byID('vaultUpdateSortFilter').disabled = value
 	byID('vaultIncludeIgnoredUpdates').disabled = value
+	byID('vaultUpdateSearch').disabled = value
 	for ( const element of document.querySelectorAll('.vault-update-filter-input') ) {
 		element.disabled = value
 	}
@@ -437,6 +454,72 @@ function setProgress(percent, label) {
 	byID('vaultUpdatesProgressLabel').textContent = label
 }
 
+function formatTaskDuration(milliseconds) {
+	const seconds = Math.max(0, Math.round(milliseconds / 1000))
+	const hours = Math.floor(seconds / 3600)
+	const minutes = Math.floor((seconds % 3600) / 60)
+	const remainder = seconds % 60
+	return hours > 0
+		? `${hours}:${minutes.toString().padStart(2, '0')}:${remainder.toString().padStart(2, '0')}`
+		: `${minutes}:${remainder.toString().padStart(2, '0')}`
+}
+
+function showUpdaterProgress(title, message, total) {
+	updaterTaskStartedAt = performance.now()
+	byID('vaultUpdateTaskTitle').textContent = title
+	byID('vaultUpdateTaskMessage').textContent = message
+	byID('vaultUpdateTaskCurrent').textContent = 'Preparing...'
+	byID('vaultUpdateTaskCount').textContent = `0 of ${total} complete`
+	byID('vaultUpdateTaskTiming').textContent = 'Elapsed 0:00 · Remaining time calculating…'
+	byID('vaultUpdateTaskBar').style.width = '0%'
+	byID('vaultUpdateTaskPercent').textContent = '0%'
+	if ( !byID('vaultUpdateTaskDialog').open ) { byID('vaultUpdateTaskDialog').showModal() }
+}
+
+function updaterProgressCurrentLabel(phase, currentName, state) {
+	const operation = phase === 'downloading' ? 'Downloading' : 'Checking'
+	if ( state === 'starting' ) { return `${operation}${currentName === '' ? '' : ` ${currentName}`}...` }
+	if ( state === 'failed' ) { return `Finished ${currentName} with an issue` }
+	if ( state === 'working' ) { return `${phase === 'checking' ? 'Checking updates' : 'Working'}: ${currentName || 'in progress'}` }
+	if ( state === 'finalizing' ) { return 'Saving update check results...' }
+	return currentName !== '' ? `Finished ${currentName}` : `${phase === 'checking' ? 'Checking updates' : 'Working'}...`
+}
+
+function updaterProgressTiming(phase, done, total, elapsed, remaining) {
+	const finishing = phase === 'checking' && done >= total && total > 0
+	const estimate = remaining === null ? (finishing ? 'Finishing up…' : 'Remaining time calculating…') : `About ${formatTaskDuration(remaining)} remaining`
+	return `Elapsed ${formatTaskDuration(elapsed)} · ${estimate}`
+}
+
+function updateUpdaterProgress({ current = 0, total = 0, currentName = '', phase = '', elapsedMS = null, state = '' } = {}) {
+	const safeTotal = Math.max(0, total)
+	const done = Math.max(0, Math.min(current, safeTotal))
+	const percent = safeTotal === 0 ? 0 : Math.round((done / safeTotal) * 100)
+	const elapsed = elapsedMS ?? (performance.now() - updaterTaskStartedAt)
+	const remaining = done > 0 && safeTotal > done ? (elapsed / done) * (safeTotal - done) : null
+	const visiblePercent = phase === 'checking' && done >= safeTotal && safeTotal > 0 ? 96 : percent
+	byID('vaultUpdateTaskBar').style.width = `${visiblePercent}%`
+	byID('vaultUpdateTaskPercent').textContent = `${visiblePercent}%`
+	byID('vaultUpdateTaskCount').textContent = `${done} of ${safeTotal} complete`
+	byID('vaultUpdateTaskTiming').textContent = updaterProgressTiming(phase, done, safeTotal, elapsed, remaining)
+	byID('vaultUpdateTaskCurrent').textContent = updaterProgressCurrentLabel(phase, currentName, state)
+}
+
+function hideUpdaterProgress() {
+	const dialog = byID('vaultUpdateTaskDialog')
+	if ( dialog.open ) { dialog.close() }
+}
+
+function receiveUpdaterProgress(progress) {
+	if ( !byID('vaultUpdateTaskDialog').open ) {
+		showUpdaterProgress('Saving updates to the Vault', 'Downloading and checking selected mod files.', progress.total ?? 0)
+	}
+	if ( typeof progress.message === 'string' && progress.message !== '' ) {
+		byID('vaultUpdateTaskMessage').textContent = progress.message
+	}
+	updateUpdaterProgress({ ...progress, currentName : progress.modName })
+}
+
 function setStatus(message, kind = 'secondary') {
 	const status = byID('vaultUpdateStatus')
 	status.textContent = message
@@ -445,16 +528,18 @@ function setStatus(message, kind = 'secondary') {
 
 function updatePauseButton() {
 	const button = byID('vaultUpdatesPause')
+	const label = button.querySelector('span')
 	button.disabled = !isRemoteCheckRunning
-	button.textContent = isUpdateCheckPaused ? 'Resume checks' : 'Pause checks'
+	if ( label !== null ) { label.textContent = isUpdateCheckPaused ? 'Resume checks' : 'Pause checks' }
 	button.classList.toggle('btn-warning', isUpdateCheckPaused)
 	button.classList.toggle('btn-outline-warning', !isUpdateCheckPaused)
 }
 
 function updateStopButton() {
 	const button = byID('vaultUpdatesStop')
+	const label = button.querySelector('span')
 	button.disabled = !isRemoteCheckRunning || isUpdateCheckStopped
-	button.textContent = isUpdateCheckStopped ? 'Stopping...' : 'Stop scan'
+	if ( label !== null ) { label.textContent = isUpdateCheckStopped ? 'Stopping...' : 'Stop scan' }
 }
 
 function resumeUpdateChecks() {
@@ -506,37 +591,8 @@ function setCandidateCounts({
 	}
 }
 
-function getSources(record) {
-	const sources = []
-	const seen = new Set()
-	const addSource = (source) => {
-		const sourceKey = `${source.sourceType}:${source.modHubID ?? source.sourceURL}`
-		if ( seen.has(sourceKey) ) { return }
-		seen.add(sourceKey)
-		sources.push(source)
-	}
-
-	for ( const rawModHubID of record.modHubIDs ?? [] ) {
-		const modHubID = Number(rawModHubID)
-		if ( Number.isInteger(modHubID) && modHubID > 0 ) {
-			addSource({
-				modHubID,
-				sourceType : 'modhub',
-				sourceURL  : record.modHubURL ?? `https://www.farming-simulator.com/mod.php?mod_id=${modHubID}&title=fs2025`,
-			})
-		}
-	}
-
-	const sourceURL = record.sourceURL ?? ''
-	if ( /^https:\/\/github\.com\//iu.test(sourceURL) ) {
-		addSource({ modHubID : null, sourceType : 'github', sourceURL })
-	}
-
-	return sources
-}
-
 function makeGroupKey(modName, source) {
-	return `${source.sourceType}:${source.modHubID ?? source.sourceURL}:${canonicalVaultModName(modName).toLocaleLowerCase()}`
+	return candidateGroupKey(modName, source, canonicalVaultModName)
 }
 
 function canonicalVaultModName(value) {
@@ -581,6 +637,108 @@ function hasIgnoreUpdateTag(tags) {
 	return tags.some((tag) => String(tag ?? '').trim().toLocaleLowerCase() === UPDATE_IGNORE_TAG)
 }
 
+async function loadUpdateIgnoreMods() {
+	const vault = await window.vault_update_IPC.getVault()
+	const entries = Array.isArray(vault.entries) ? vault.entries : (Array.isArray(vault.records) ? vault.records : [])
+	const byName = new Map()
+	for ( const record of entries ) {
+		const modName = vaultRecordModName(record)
+		const key = vaultTagKey(modName)
+		if ( key === '' ) { continue }
+		const item = byName.get(key) ?? { collections : new Set(), files : new Set(), modName, tags : tagsForVaultRecord(record, vault.tags ?? {}) }
+		for ( const collection of collectionNamesForRecord(record) ) { item.collections.add(collection) }
+		if ( record.fileName ) { item.files.add(record.fileName) }
+		byName.set(key, item)
+	}
+	updateIgnoreMods = [...byName.values()].map((item) => ({
+		...item,
+		collections : [...item.collections],
+		files : [...item.files],
+		ignored : hasIgnoreUpdateTag(item.tags),
+	})).sort((a, b) => a.modName.localeCompare(b.modName))
+	return updateIgnoreMods
+}
+
+function renderUpdateIgnoreList() {
+	const query = byID('vaultUpdateIgnoreSearch').value.trim().toLocaleLowerCase()
+	const ignored = updateIgnoreMods.filter((item) => item.ignored)
+	const matches = (query === '' ? ignored : updateIgnoreMods.filter((item) =>
+		[item.modName, ...item.files, ...item.collections].some((value) => value.toLocaleLowerCase().includes(query))))
+	const shown = matches.slice(0, 150)
+	byID('vaultUpdateIgnoreSummary').textContent = `${ignored.length} mod${ignored.length === 1 ? '' : 's'} ignored; ${updateIgnoreMods.length} Vault mods available to manage.`
+	const list = byID('vaultUpdateIgnoreRows')
+	list.replaceChildren()
+	if ( shown.length === 0 ) {
+		const empty = document.createElement('div')
+		empty.className = 'list-group-item bg-dark text-body-secondary'
+		empty.textContent = query === '' ? 'No mods are currently ignored.' : 'No Vault mods match that search.'
+		list.append(empty)
+		return
+	}
+	for ( const item of shown ) {
+		const row = document.createElement('div')
+		row.className = 'list-group-item bg-dark text-body'
+		const header = document.createElement('div')
+		header.className = 'd-flex justify-content-between align-items-start gap-3'
+		const info = document.createElement('div')
+		const name = document.createElement('div')
+		name.className = 'fw-semibold'
+		name.textContent = item.modName
+		info.append(name)
+		const meta = document.createElement('div')
+		meta.className = 'small text-body-secondary'
+		meta.textContent = [...item.files, ...item.collections].join(' · ') || 'Vault mod'
+		info.append(meta)
+		header.append(info)
+		const action = document.createElement('button')
+		action.type = 'button'
+		action.className = item.ignored ? 'btn btn-sm btn-outline-secondary flex-shrink-0' : 'btn btn-sm btn-outline-warning flex-shrink-0'
+		action.textContent = item.ignored ? 'Remove from ignore list' : 'Ignore future checks'
+		action.disabled = isBusy
+		action.addEventListener('click', () => { void setUpdateIgnored(item, !item.ignored) })
+		header.append(action)
+		row.append(header)
+		list.append(row)
+	}
+	if ( matches.length > shown.length ) {
+		const more = document.createElement('div')
+		more.className = 'small text-body-secondary mt-2'
+		more.textContent = `Showing the first ${shown.length} of ${matches.length} matches. Refine your search to see a specific mod.`
+		list.append(more)
+	}
+}
+
+async function setUpdateIgnored(item, shouldIgnore) {
+	const feedback = byID('vaultUpdateIgnoreFeedback')
+	feedback.textContent = ''
+	try {
+		const vault = await window.vault_update_IPC.getVault()
+		const current = vault.tags?.[vaultTagKey(item.modName)]?.tags
+		const tags = Array.isArray(current) ? current.filter((tag) => String(tag ?? '').trim().toLocaleLowerCase() !== UPDATE_IGNORE_TAG) : []
+		if ( shouldIgnore ) { tags.push('Ignore Updates') }
+		const result = await window.vault_update_IPC.saveTags({ modName : item.modName, tags })
+		if ( result?.ok !== true ) { throw new Error(result?.error ?? 'Could not save the update ignore list.') }
+		feedback.textContent = shouldIgnore ? `${item.modName} will be skipped by future update scans.` : `${item.modName} will be included in future update scans.`
+		await loadUpdateIgnoreMods()
+		renderUpdateIgnoreList()
+		await loadCandidates(false, false)
+	} catch (err) {
+		feedback.textContent = `Could not update the ignore list: ${err.message}`
+	}
+}
+
+function openUpdateIgnoreList() {
+	byID('vaultUpdateIgnoreFeedback').textContent = ''
+	byID('vaultUpdateIgnoreSearch').value = ''
+	void loadUpdateIgnoreMods().then(() => {
+		renderUpdateIgnoreList()
+		byID('vaultUpdateIgnoreDialog').showModal()
+	}).catch((err) => {
+		byID('vaultUpdateIgnoreFeedback').textContent = `Could not load the ignore list: ${err.message}`
+		byID('vaultUpdateIgnoreDialog').showModal()
+	})
+}
+
 function uniqueStrings(values) {
 	return [...new Set(values.filter((value) => typeof value === 'string' && value.trim() !== '').map((value) => value.trim()))]
 }
@@ -589,10 +747,34 @@ function autoTag(key, label, group) {
 	return { group, key : `${group}:${key}`, label }
 }
 
+function modHubCategoryPathsForRecord(record) {
+	const paths = new Map()
+	for ( const value of [...(record.modHubCategoryPaths ?? []), ...(record.modHubCategories ?? [])] ) {
+		const parts = (Array.isArray(value) ? value : [value])
+			.filter((part) => typeof part === 'string' && part.trim() !== '')
+			.flatMap((part) => part.split(/\s+(?:>|-)\s+/u).map((segment) => segment.trim()).filter(Boolean))
+		if ( parts.length !== 0 ) { paths.set(parts.map((part) => part.toLocaleLowerCase()).join('/'), parts) }
+	}
+	return [...paths.values()]
+}
+
 function autoTagsForVaultRecord(record) {
-	const sources = getSources(record).map((source) => autoTag(source.sourceType, sourceLabel(source.sourceType), 'source'))
+	const sources = sourcesForVaultRecord(record).map((source) => autoTag(source.sourceType, sourceLabel(source.sourceType), 'source'))
+	const modHubCategoryTags = new Map()
+	for ( const categoryPath of modHubCategoryPathsForRecord(record) ) {
+		const parent = categoryPath[0]
+		const parentTag = autoTag(parent, parent, 'modhub')
+		modHubCategoryTags.set(parentTag.key, parentTag)
+		if ( categoryPath.length > 1 ) {
+			const child = categoryPath[1]
+			const childTag = autoTag(`${parent}/${child}`, child, 'modhubChild')
+			childTag.parentKey = parentTag.key
+			childTag.parentLabel = parent
+			modHubCategoryTags.set(childTag.key, childTag)
+		}
+	}
 	return [
-		...uniqueStrings(record.modHubCategories ?? []).map((value) => autoTag(value, value, 'modhub')),
+		...modHubCategoryTags.values(),
 		...uniqueStrings(record.itemCategories ?? []).map((value) => autoTag(value, value, 'category')),
 		...uniqueStrings(record.itemBrands ?? []).map((value) => autoTag(value, value, 'brand')),
 		...uniqueStrings(record.modTypes ?? []).map((value) => autoTag(value, value, 'type')),
@@ -711,6 +893,7 @@ function autoTagGroupLabel(group) {
 		brand     : 'Manufacturer / brand',
 		category  : 'Internal store category',
 		modhub    : 'ModHub category',
+		modhubChild : 'ModHub subcategories',
 		source    : 'Update source',
 		storeItem : 'Store-item type',
 		type      : 'Internal mod type',
@@ -721,13 +904,19 @@ function fillAutoTagFilter(vaultEntries = []) {
 	const menu = byID('vaultUpdateAutoTagFilterMenu')
 	const tagsByGroup = new Map()
 	autoTagLabels.clear()
+	autoTagParentKeys.clear()
 	for ( const tag of vaultEntries.flatMap((record) => autoTagsForVaultRecord(record)) ) {
 		if ( !tagsByGroup.has(tag.group) ) { tagsByGroup.set(tag.group, new Map()) }
 		tagsByGroup.get(tag.group).set(tag.key, tag)
-		autoTagLabels.set(tag.key, tag.label)
+		autoTagLabels.set(tag.key, tag.group === 'modhubChild' ? `${tag.parentLabel} › ${tag.label}` : tag.label)
+		if ( typeof tag.parentKey === 'string' ) { autoTagParentKeys.set(tag.key, tag.parentKey) }
 	}
 	for ( const key of selectedAutoTagKeys ) {
 		if ( !autoTagLabels.has(key) ) { selectedAutoTagKeys.delete(key) }
+	}
+	const selectedModHubParents = new Set([...selectedAutoTagKeys].filter((key) => key.startsWith('modhub:')))
+	for ( const [key, parentKey] of autoTagParentKeys ) {
+		if ( !selectedModHubParents.has(parentKey) ) { selectedAutoTagKeys.delete(key) }
 	}
 
 	menu.replaceChildren()
@@ -743,12 +932,18 @@ function fillAutoTagFilter(vaultEntries = []) {
 		header.textContent = autoTagGroupLabel(group)
 		menu.append(header)
 		for ( const [index, tag] of [...tagsByGroup.get(group).values()].toSorted((left, right) => left.label.localeCompare(right.label)).entries() ) {
+			if ( tag.group === 'modhubChild' && !selectedModHubParents.has(tag.parentKey) ) { continue }
 			menu.append(makeFilterCheckbox({
 				checked : selectedAutoTagKeys.has(tag.key),
 				id      : checkboxID('vault-update-auto-tag', tag.key, index),
-				label   : tag.label,
+				label   : tag.group === 'modhubChild' ? `↳ ${tag.label}` : tag.label,
 				onChange : (event) => {
-					if ( event.currentTarget.checked ) { selectedAutoTagKeys.add(tag.key) } else { selectedAutoTagKeys.delete(tag.key) }
+					if ( event.currentTarget.checked ) {
+						selectedAutoTagKeys.add(tag.key)
+						if ( tag.group === 'modhubChild' && selectedAutoTagKeys.has(tag.parentKey) ) {
+							setFilterMatchMode('vaultUpdateAutoTagMode', 'all')
+						}
+					} else { selectedAutoTagKeys.delete(tag.key) }
 					updateTagFilterSummaries()
 					loadCandidates(false, false)
 				},
@@ -860,16 +1055,139 @@ async function openNoSourceDetail(record) {
 	}
 }
 
+async function updateNoSourceEditorHint(sourceURL) {
+	const hint = byID('vaultNoSourceEditHint')
+	if ( hint === null ) { return }
+	const cleanSourceURL = String(sourceURL ?? '').trim()
+	if ( cleanSourceURL === '' ) {
+		hint.className = 'small mt-2 text-body-secondary'
+		hint.textContent = 'No Source URL is saved for this mod.'
+		return
+	}
+	try {
+		const sourceInfo = await window.vault_update_IPC.getSourceInfo(cleanSourceURL)
+		const supported = sourceInfo?.type === 'github' || sourceInfo?.type === 'modhub'
+		hint.className = `small mt-2 ${supported ? 'text-success' : 'text-warning'}`
+		hint.textContent = supported
+			? `${sourceInfo.label} source saved here can be checked by the Vault updater.`
+			: `${sourceInfo?.label ?? 'Manual'} source can be recorded, but it will not be checked automatically.`
+	} catch {
+		hint.className = 'small mt-2 text-warning'
+		hint.textContent = 'Source URL can be saved, but it could not be classified right now.'
+	}
+}
+
+function setNoSourceSaveFeedback(message, kind = 'success') {
+	const feedback = byID('vaultNoSourceSaveFeedback')
+	if ( feedback === null ) { return }
+	clearTimeout(noSourceSaveFeedbackTimer)
+	feedback.className = `alert alert-${kind} py-2`
+	feedback.textContent = message
+	noSourceSaveFeedbackTimer = setTimeout(() => hideNoSourceSaveFeedback(), 10000)
+}
+
+function hideNoSourceSaveFeedback() {
+	clearTimeout(noSourceSaveFeedbackTimer)
+	noSourceSaveFeedbackTimer = null
+	const feedback = byID('vaultNoSourceSaveFeedback')
+	if ( feedback === null ) { return }
+	feedback.className = 'alert py-2 d-none'
+	feedback.textContent = ''
+}
+
+function selectNoSourceRecord(record, { focus = false } = {}) {
+	if ( selectedNoSourceRecord?.hash !== record.hash || selectedNoSourceRecord?.modName !== record.modName ) {
+		hideNoSourceSaveFeedback()
+	}
+	selectedNoSourceRecord = record
+	const editor = byID('vaultNoSourceEditor')
+	const name = byID('vaultNoSourceEditName')
+	const input = byID('vaultNoSourceEditURL')
+	if ( editor === null || name === null || input === null ) { return }
+	editor.classList.remove('d-none')
+	name.textContent = record.modName
+	input.value = record.sourceURL ?? ''
+	updateNoSourceEditorHint(input.value)
+	for ( const row of document.querySelectorAll('.vault-no-source-row') ) {
+		row.classList.toggle('active', row.dataset.hash === record.hash && row.dataset.modName === record.modName)
+	}
+	if ( focus ) {
+		input.focus()
+		input.select()
+	}
+}
+
+async function saveNoSourceURL(sourceURL) {
+	if ( selectedNoSourceRecord === null ) {
+		setStatus('Choose a no-source Vault mod first.', 'warning')
+		return
+	}
+	const record = selectedNoSourceRecord
+	let result = null
+	try {
+		localSourceSaveModName = record.modName
+		result = await window.vault_update_IPC.saveSourceURL({
+			hash      : record.hash,
+			modName   : record.modName,
+			sourceURL,
+		})
+		if ( result?.ok === false ) {
+			throw new Error(result.error ?? 'Unknown error')
+		}
+	} catch (err) {
+		localSourceSaveModName = null
+		setStatus(`Could not save Source URL: ${err.message}`, 'danger')
+		return
+	}
+	setTimeout(() => {
+		if ( localSourceSaveModName === record.modName ) { localSourceSaveModName = null }
+	}, 2000)
+	const sourceInfo = result.sourceInfo ?? {}
+	const supported = sourceInfo.type === 'github' || sourceInfo.type === 'modhub'
+	const feedbackKind = supported || result.sourceURL === '' ? 'success' : 'warning'
+	const feedbackMessage = result.sourceURL === ''
+		? `Source URL cleared for ${result.modName}.`
+		: `Saved ${sourceInfo.label ?? 'source'} link for ${result.modName}.${supported ? ' The Vault updater can now check it automatically.' : ' This link is recorded, but it is not an automatic update source.'}`
+	setNoSourceSaveFeedback(feedbackMessage, feedbackKind)
+	const hint = byID('vaultNoSourceEditHint')
+	if ( hint !== null ) {
+		hint.className = `small mt-2 text-${feedbackKind}`
+		hint.textContent = feedbackMessage
+	}
+	setStatus(
+		result.sourceURL === ''
+			? `Cleared Source URL for ${result.modName}.`
+			: `Saved ${sourceInfo.label ?? 'source'} URL for ${result.modName}.${supported ? ' It can now be checked by the Vault updater.' : ' This source is recorded as manual only.'}`,
+		feedbackKind
+	)
+	await loadCandidates(false, false)
+	if ( byID('vaultNoSourceDialog')?.open ) { reviewNoSourceRecords() }
+}
+
+async function refreshNoSourceAfterSourceChange(payload = {}) {
+	const changedModName = String(payload.modName ?? '').trim()
+	if ( localSourceSaveModName !== null && changedModName.toLocaleLowerCase() === localSourceSaveModName.toLocaleLowerCase() ) {
+		localSourceSaveModName = null
+		return
+	}
+	if ( !byID('vaultNoSourceDialog')?.open || isBusy ) { return }
+	await loadCandidates(false, false)
+	if ( byID('vaultNoSourceDialog')?.open ) { reviewNoSourceRecords() }
+}
+
 function noSourceReviewRow(record) {
 	const row = document.createElement('button')
 	row.className = 'list-group-item list-group-item-action bg-dark text-body border-secondary vault-no-source-row'
 	row.type = 'button'
-	row.title = 'Right-click to open this mod in the details window.'
+	row.dataset.hash = record.hash
+	row.dataset.modName = record.modName
+	row.title = 'Double-click to edit the Source URL. Right-click opens full details.'
+	row.addEventListener('click', () => selectNoSourceRecord(record))
 	row.addEventListener('contextmenu', (event) => {
 		event.preventDefault()
 		openNoSourceDetail(record)
 	})
-	row.addEventListener('dblclick', () => openNoSourceDetail(record))
+	row.addEventListener('dblclick', () => selectNoSourceRecord(record, { focus : true }))
 
 	const wrapper = document.createElement('div')
 	wrapper.className = 'd-flex gap-3 align-items-center'
@@ -925,6 +1243,10 @@ function reviewNoSourceRecords() {
 	list.replaceChildren()
 	const records = noSourceRecords.toSorted((left, right) => compareUpdateCandidates(left, right))
 	summary.textContent = `${records.length} Vault mod${records.length === 1 ? '' : 's'} matched the current filters but have no supported update source.`
+	if ( selectedNoSourceRecord !== null ) {
+		selectedNoSourceRecord = records.find((record) => record.hash === selectedNoSourceRecord.hash && record.modName === selectedNoSourceRecord.modName) ?? null
+	}
+	if ( selectedNoSourceRecord === null ) { byID('vaultNoSourceEditor')?.classList.add('d-none') }
 	if ( records.length === 0 ) {
 		const empty = document.createElement('div')
 		empty.className = 'list-group-item bg-dark text-body-secondary border-secondary'
@@ -932,10 +1254,12 @@ function reviewNoSourceRecords() {
 		list.append(empty)
 	} else {
 		for ( const record of records ) { list.append(noSourceReviewRow(record)) }
+		if ( selectedNoSourceRecord !== null ) { selectNoSourceRecord(selectedNoSourceRecord) }
 	}
 	if ( !dialog.open ) { dialog.showModal() }
 }
 
+// eslint-disable-next-line complexity
 function cardFor(candidate) {
 	const card = document.createElement('div')
 	card.className = 'card mb-3 bg-dark border-secondary vault-update-card'
@@ -958,7 +1282,7 @@ function cardFor(candidate) {
 	check.className = 'form-check-input m-0 vault-update-select-checkbox'
 	check.dataset.candidateKey = candidate.key
 	check.checked = selectedKeys.has(candidate.key)
-	check.disabled = isBusy
+	check.disabled = isBusy || candidate.isModHubPrefab === true
 	check.addEventListener('change', () => {
 		if ( check.checked ) { selectedKeys.add(candidate.key) } else { selectedKeys.delete(candidate.key) }
 		updateSelectionText()
@@ -987,7 +1311,9 @@ function cardFor(candidate) {
 
 	const detail = document.createElement('div')
 	detail.className = 'text-body-secondary'
-	detail.textContent = `${sourceLabel(candidate.sourceType)} | Vault ${candidate.localVersion} -> Latest ${candidate.remoteVersion}`
+	detail.textContent = candidate.isModHubPrefab
+		? 'ModHub Prefab | Manual check only'
+		: `${sourceLabel(candidate.sourceType)} | Vault ${candidate.localVersion} -> Latest ${candidate.remoteVersion}`
 	contentColumn.append(detail)
 
 	const actionColumn = document.createElement('div')
@@ -996,8 +1322,12 @@ function cardFor(candidate) {
 
 	const versionBadges = document.createElement('div')
 	versionBadges.className = 'mb-2'
-	addBadge(versionBadges, `Vault ${candidate.localVersion}`, 'text-bg-secondary me-2')
-	addBadge(versionBadges, `${sourceLabel(candidate.sourceType)} ${candidate.remoteVersion}`, 'text-bg-warning')
+	if ( candidate.isModHubPrefab ) {
+		addBadge(versionBadges, 'Manual check only', 'text-bg-secondary')
+	} else {
+		addBadge(versionBadges, `Vault ${candidate.localVersion}`, 'text-bg-secondary me-2')
+		addBadge(versionBadges, `${sourceLabel(candidate.sourceType)} ${candidate.remoteVersion}`, 'text-bg-warning')
+	}
 	actionColumn.append(versionBadges)
 
 	const sourceBadges = document.createElement('div')
@@ -1029,15 +1359,17 @@ function cardFor(candidate) {
 	}
 
 	const updateStatus = document.createElement('div')
-	updateStatus.className = candidate.packageMismatch === null ? 'text-warning mb-3' : 'text-danger mb-3'
-	updateStatus.textContent = candidate.packageMismatch === null
-		? 'Update may be available'
-		: packageMismatchMessage(candidate.packageMismatch, candidate.remoteVersion)
+	updateStatus.className = candidate.isModHubPrefab ? 'text-body-secondary mb-3' : candidate.packageMismatch === null ? 'text-warning mb-3' : 'text-danger mb-3'
+	updateStatus.textContent = candidate.isModHubPrefab
+		? 'This is a prefab asset for map makers, not a playable mod. Its ZIP has no modDesc version, so the updater cannot compare, install, or update it automatically.'
+		: candidate.packageMismatch === null
+			? 'Update may be available'
+			: packageMismatchMessage(candidate.packageMismatch, candidate.remoteVersion)
 	actionColumn.append(updateStatus)
 
 	const availability = document.createElement('div')
 	availability.className = 'small mb-3'
-	addBadge(availability, candidate.downloadURL ? 'ZIP download available' : 'Manual download only', candidate.downloadURL ? 'text-bg-success me-2' : 'text-bg-secondary me-2')
+	addBadge(availability, candidate.isModHubPrefab ? 'Prefab download on ModHub' : candidate.downloadURL ? 'ZIP download available' : 'Manual download only', candidate.downloadURL ? 'text-bg-success me-2' : 'text-bg-secondary me-2')
 	if ( candidate.downloadURL ) {
 		availability.append(document.createTextNode(candidate.assetName ?? candidate.fileName))
 	}
@@ -1045,14 +1377,23 @@ function cardFor(candidate) {
 
 	const openButton = document.createElement('button')
 	openButton.className = 'btn btn-primary w-100'
-	openButton.textContent = 'Open Web Page'
+	openButton.textContent = candidate.isModHubPrefab ? 'Open ModHub page' : 'Open Web Page'
 	openButton.addEventListener('click', () => window.vault_update_IPC.openURL(candidate.pageURL))
 	actionColumn.append(openButton)
+	const ignoreButton = document.createElement('button')
+	ignoreButton.type = 'button'
+	ignoreButton.className = 'btn btn-outline-warning w-100 mt-2'
+	ignoreButton.textContent = candidate.isUpdateIgnored ? 'Remove from ignore list' : 'Ignore future checks'
+	ignoreButton.disabled = isBusy
+	ignoreButton.addEventListener('click', () => { void setUpdateIgnored({ modName : candidate.modName }, !candidate.isUpdateIgnored) })
+	actionColumn.append(ignoreButton)
 
 	if ( !candidate.downloadURL ) {
 		const help = document.createElement('div')
 		help.className = 'small text-body-secondary mt-3'
-		help.textContent = 'This source does not provide a direct ZIP download. Open its web page and add the ZIP to a collection or scan it into the Vault afterwards.'
+		help.textContent = candidate.isModHubPrefab
+			? 'Prefab assets are kept in the Vault for reference. Open the ModHub page to check the listing and download the asset manually if needed.'
+			: 'This source does not provide a direct ZIP download. Open its web page and add the ZIP to a collection or scan it into the Vault afterwards.'
 		body.append(help)
 	}
 
@@ -1062,7 +1403,9 @@ function cardFor(candidate) {
 function setAllSelections(selected) {
 	const visibleKeys = new Set(visibleCandidates().map((candidate) => candidate.key))
 	if ( selected ) {
-		for ( const key of visibleKeys ) { selectedKeys.add(key) }
+		for ( const candidate of visibleCandidates() ) {
+			if ( !candidate.isModHubPrefab ) { selectedKeys.add(candidate.key) }
+		}
 	} else {
 		selectedKeys = new Set([...selectedKeys].filter((key) => !visibleKeys.has(key)))
 	}
@@ -1091,23 +1434,24 @@ function updateSelectionText() {
 	const stateSummary = byID('vaultUpdateStateSummary')
 
 	byID('vaultUpdateSelectionControls').classList.toggle('d-none', candidates.length === 0)
+	byID('vaultUpdateSelectAllVisible').classList.toggle('d-none', candidates.length === 0)
+	byID('vaultUpdateSelectAllVisible').disabled = isBusy || visibleCount === 0
 	if ( stateSummary !== null ) {
 		stateSummary.textContent = stateSummaryText(visible)
 	}
 	byID('vaultUpdatesSelectedCount').textContent = `Selected: ${selectedCount}`
 	if ( selectedCount === 0 ) {
-		byID('vaultUpdateSelection').textContent = '0 updates selected. Downloads are stored in the Vault only.'
+		byID('vaultUpdateSelectionText').textContent = '0 updates selected. Downloads are stored in the Vault only.'
 	} else {
 		const parts = [`${selectedCount} selected`, `${selectedDownloadableCount} downloadable`]
 		if ( selectedStateCounts.ready > 0 ) { parts.push(`${selectedStateCounts.ready} ready`) }
 		if ( selectedStateCounts.review > 0 ) { parts.push(`${selectedStateCounts.review} need review`) }
 		if ( selectedStateCounts.manual > 0 ) { parts.push(`${selectedStateCounts.manual} manual only`) }
 		if ( selectedStateCounts.packageMismatch > 0 ) { parts.push(`${selectedStateCounts.packageMismatch} package mismatch`) }
-		byID('vaultUpdateSelection').textContent = `${parts.join(' | ')}. Downloads are stored in the Vault only.`
+		byID('vaultUpdateSelectionText').textContent = `${parts.join(' | ')}. Downloads are stored in the Vault only.`
 	}
 	byID('vaultUpdatesDownloadSelected').disabled = isBusy || selectedDownloadableCount === 0
 	byID('vaultUpdatesOpenSelected').disabled = isBusy || selectedCount === 0
-	byID('vaultUpdatesSelectAll').disabled = isBusy || visibleCount === 0
 	byID('vaultUpdatesSelectReady').disabled = isBusy || visible.filter((candidate) => candidateUpdateState(candidate) === 'ready').length === 0
 	byID('vaultUpdatesSelectNone').disabled = isBusy || selectedCount === 0
 }
@@ -1288,7 +1632,7 @@ async function mapWithConcurrency(items, concurrency, worker) {
 		while ( nextIndex < items.length && !isUpdateCheckStopped ) {
 			// eslint-disable-next-line no-await-in-loop
 			await waitWhileUpdateCheckPaused()
-			if ( isUpdateCheckStopped ) { return }
+			if ( isUpdateCheckStopped || nextIndex >= items.length ) { return }
 			const index = nextIndex
 			nextIndex++
 			// eslint-disable-next-line no-await-in-loop
@@ -1303,8 +1647,10 @@ async function mapWithConcurrency(items, concurrency, worker) {
 async function loadCandidates(force = false, runRemoteChecks = false) {
 	if ( isBusy ) { return }
 	setBusy(true, 'Loading Vault...')
+	if ( runRemoteChecks ) { showUpdaterProgress('Checking Vault updates', 'Preparing the list of mods and update sources to check.', 0) }
 	clearDownloadResults()
 	const checkStartedAt = performance.now()
+	let collectionRefreshResult = null
 	// A fresh update check must never inherit selection from an older result
 	// set. Only the visible ticked rows may be downloaded.
 	selectedKeys.clear()
@@ -1312,6 +1658,9 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 	for ( const filter of document.querySelectorAll('.vault-review-reason-filter') ) { filter.checked = false }
 	syncSelectionCheckboxes()
 	try {
+		if ( runRemoteChecks ) {
+			collectionRefreshResult = await window.vault_update_IPC.prepareCollectionsForUpdateScan()
+		}
 		const vault = await window.vault_update_IPC.getVault()
 		const groups = new Map()
 		noSourceRecords = []
@@ -1351,7 +1700,7 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 				tagSkipped++
 				continue
 			}
-			const sources = getSources(record)
+			const sources = sourcesForVaultRecord(record)
 			if ( sources.length === 0 ) {
 				skipped++
 				noSourceRecords.push(noSourceReviewRecord(record, customTags, autoTags))
@@ -1367,6 +1716,7 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 					hashes        : [],
 					key,
 					localVersions : [],
+					modHubCategories : [],
 					modHubID      : source.modHubID,
 					modIcon       : typeof record.modIcon === 'string' && record.modIcon !== '' ? record.modIcon : null,
 					modName,
@@ -1377,6 +1727,7 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 					updatedTime   : 0,
 				}
 				existing.gameVersions.push(...(record.gameVersions ?? []))
+				existing.modHubCategories.push(...(record.modHubCategories ?? []), ...(record.modHubCategoryPaths ?? []))
 				if ( typeof record.hash === 'string' && record.hash !== '' ) { existing.hashes.push(record.hash) }
 				existing.localVersions.push(...(record.versions ?? []))
 				existing.tags.push(...customTags.filter((tag) => !existing.tags.includes(tag)))
@@ -1409,25 +1760,113 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 			return
 		}
 		let checked = 0
+		let active = 0
+		byID('vaultUpdateTaskMessage').textContent = `Checking ${sourceGroups.length} update sources. This window will show progress and estimated time remaining.`
+		const sources = Object.fromEntries(['modhub', 'github'].map((source) => [source, {
+			cacheHits : 0, catalogueDetailFailures : 0, catalogueDetailLookups : 0, catalogueMatches : 0, failures : 0, fresh : 0, freshMS : 0,
+			http403or429 : 0, httpErrors : 0, maxMS : 0, parseMS : 0, requestMS : 0, requests : 0, requestTimeouts : 0, shared : 0, timeouts : 0,
+		}]))
+		let modHubCatalogueVersions = {}
+		let modHubCachedPageVersions = {}
+		let modHubCatalogueCategories = {}
+		if ( !force ) {
+			const modHubIDs = [...new Set(sourceGroups
+				.filter((group) => group.sourceType === 'modhub')
+				.map((group) => group.modHubID)
+				.filter((modHubID) => Number.isSafeInteger(modHubID) && modHubID > 0))]
+			if ( modHubIDs.length !== 0 ) {
+				try {
+					const catalogue = await window.vault_update_IPC.getModHubCatalogue(modHubIDs)
+					if ( catalogue?.fresh === true && typeof catalogue.versions === 'object' && catalogue.versions !== null ) {
+						modHubCatalogueVersions = catalogue.versions
+						modHubCachedPageVersions = catalogue.pageVersions ?? {}
+						modHubCatalogueCategories = catalogue.categories ?? {}
+					}
+				} catch (err) {
+					window.log.warning('Unable to use the ModHub version catalogue; checking ModHub pages instead.', err.message)
+				}
+			}
+		}
+		const updateCheckProgress = () => {
+			const percent = Math.round((checked / Math.max(sourceGroups.length, 1)) * 90)
+			const progressLabel = `Checked ${checked} of ${sourceGroups.length} - ${active} active`
+			setProgress(percent, progressLabel)
+			updateUpdaterProgress({ current : checked, currentName : active > 0 ? `${active} checks active` : '', phase : 'checking', state : checked === sourceGroups.length && active === 0 ? 'finalizing' : 'working', total : sourceGroups.length })
+		}
 		isUpdateCheckStopped = false
 		isRemoteCheckRunning = true
 		updatePauseButton()
 		updateStopButton()
+		for ( const group of sourceGroups ) {
+			group.modHubCategory = group.modHubCategories.find((category) => /prefab/iu.test(category)) ?? modHubCatalogueCategories[group.modHubID] ?? null
+			group.isModHubPrefab = group.sourceType === 'modhub' && typeof group.modHubCategory === 'string' && /prefab/iu.test(group.modHubCategory)
+		}
 		const remoteResults = await mapWithConcurrency(sourceGroups, REMOTE_CHECK_CONCURRENCY, async (group) => {
-			const remote = await (group.sourceType === 'modhub'
-				? window.vault_update_IPC.getModHub(group.modHubID, force)
-				: window.vault_update_IPC.getGitHub(group.sourceURL, force))
-			checked++
-			setProgress(Math.round((checked / Math.max(sourceGroups.length, 1)) * 90), `Checking ${checked} of ${sourceGroups.length}`)
-			return { group, remote }
+			active++
+			updateCheckProgress()
+			const startedAt = performance.now()
+			try {
+				const { catalogueDetailLookup, remote } = await checkVaultUpdateSource(group, force, modHubCatalogueVersions, modHubCachedPageVersions)
+				const stats = sources[group.sourceType]
+				const diagnostics = remote.checkDiagnostics
+				for ( const key of ['requests', 'requestMS', 'requestTimeouts', 'httpErrors', 'http403or429', 'parseMS'] ) {
+					stats[key] += diagnostics?.[key] ?? 0
+				}
+				const durationMS = diagnostics?.durationMS ?? performance.now() - startedAt
+				if ( diagnostics?.cache === 'catalogue' ) { stats.catalogueMatches++ }
+				else if ( diagnostics?.cache === 'catalogue-fallback' ) {
+					stats.catalogueDetailFailures++
+				} else if ( diagnostics?.cache === 'hit' ) { stats.cacheHits++ }
+				else if ( diagnostics?.cache === 'shared' ) { stats.shared++ }
+				else { stats.fresh++; stats.freshMS += durationMS }
+				if ( catalogueDetailLookup ) {
+					stats.catalogueMatches++
+					stats.catalogueDetailLookups++
+				}
+				stats.maxMS = Math.max(stats.maxMS, durationMS)
+				if ( remote.ok !== true ) { stats.failures++ }
+				if ( /timed?\s*out|timeout/iu.test(remote.error ?? '') ) { stats.timeouts++ }
+				return { group, remote }
+			} finally {
+				active--
+				checked++
+				updateCheckProgress()
+			}
 		})
 		const wasStopped = isUpdateCheckStopped
+		for ( const result of remoteResults ) {
+			if ( result === undefined ) { continue }
+			const { group, remote } = result
+			if ( group.sourceType === 'modhub' && typeof remote.category === 'string' && /prefab/iu.test(remote.category) ) {
+				group.modHubCategory = remote.category
+				group.isModHubPrefab = true
+			}
+		}
+		const reportRows = sourceGroups.map((group, index) => {
+			const remote = remoteResults[index]?.remote
+			const status = group.isModHubPrefab ? 'Manual check only' : remote === undefined ? 'Not checked' : remote.ok !== true ? 'Failed' : compareVersions(remote.version, newestVersion(group.localVersions)) > 0 ? 'Update available' : 'No newer version'
+			const detail = group.isModHubPrefab
+				? 'ModHub identifies this as a prefab asset for map makers. It is not a playable mod and cannot be version-checked or updated automatically.'
+				: remote === undefined ? 'Scan stopped before this check.' : remote.ok !== true ? window.UpdateRunReport.error(remote.error) : `Local: ${group.localVersions.join(', ')}; online: ${remote.version}${remote.detailsUnavailable ? ` (ModHub page details unavailable: ${remote.detailError})` : ''}`
+			return { detail, name : group.modName, source : group.sourceType, status }
+		})
+		if ( collectionRefreshResult?.changed === true ) {
+			reportRows.unshift({
+				detail : `Rescanned ${collectionRefreshResult.collections} tracked collections and checked ${collectionRefreshResult.scanned} collection entries. ${collectionRefreshResult.imported} Vault records were processed; ${collectionRefreshResult.skipped} entries were skipped; ${collectionRefreshResult.errors} errors occurred.`,
+				name : 'Collection refresh',
+				source : 'Tracked collections',
+				status : collectionRefreshResult.errors === 0 ? 'Completed before scan' : 'Completed with issues',
+			})
+		}
+		for ( const record of noSourceRecords ) { reportRows.push({ detail : 'No supported update source.', name : record.modName ?? record.fileName, source : '', status : 'Skipped' }) }
+		window.UpdateRunReport.show('vaultUpdateStatus', wasStopped ? 'Vault check report (stopped)' : 'Vault check report', reportRows, `${ignoredSkipped + tagSkipped + collectionSkipped} Vault records excluded by filters or Ignore Updates.`)
 		isRemoteCheckRunning = false
 		setUpdateCheckPaused(false)
 		updateStopButton()
 		await window.vault_update_IPC.updateScanMetadata({
 			updates : remoteResults
 				.filter((result) => result !== undefined)
+				.filter(({ group }) => !group.isModHubPrefab)
 				.map(({ group, remote }) => ({
 					hashes     : [...new Set(group.hashes)],
 					modHubID   : group.modHubID,
@@ -1440,9 +1879,38 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 		for ( const result of remoteResults ) {
 			if ( result === undefined ) { continue }
 			const { group, remote } = result
-			if ( !remote?.ok || typeof remote.version !== 'string' ) { continue }
-			const localVersion = newestVersion(group.localVersions)
-			if ( compareVersions(remote.version, localVersion) <= 0 ) { continue }
+			if ( group.isModHubPrefab ) {
+				const candidate = {
+					assetName : group.fileName,
+					autoTags : group.autoTags,
+					downloadSource : null,
+					downloadURL : null,
+					fileName : group.fileName,
+					gameVersion : group.gameVersions.find((value) => Number.isInteger(value)) ?? null,
+					isModHubPrefab : true,
+					isUpdateIgnored : hasIgnoreUpdateTag(group.tags),
+					key : group.key,
+					localVersion : newestVersion(group.localVersions) ?? 'Unknown',
+					modHubCategory : group.modHubCategory,
+					modHubID : group.modHubID,
+					modHubReleased : null,
+					modHubScreenshots : [],
+					modIcon : group.modIcon,
+					modName : group.modName,
+					pageURL : remote.url ?? group.sourceURL,
+					remoteVersion : 'Manual check only',
+					sourceType : group.sourceType,
+					sourceURL : group.sourceURL,
+					tags : group.tags,
+					totalSize : group.totalSize,
+					updatedTime : group.updatedTime,
+				}
+				applyPackageMismatchState(candidate)
+				candidates.push(candidate)
+				continue
+			}
+			const decision = vaultRemoteDecision(group, remote)
+			if ( !decision.available ) { continue }
 			const candidate = {
 				assetName     : remote.assetName ?? group.fileName,
 				autoTags      : group.autoTags,
@@ -1450,10 +1918,12 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 				downloadURL   : remote.hasDownload ? remote.downloadURL : null,
 				fileName      : group.fileName,
 				gameVersion   : group.gameVersions.find((value) => Number.isInteger(value)) ?? null,
+				isUpdateIgnored : hasIgnoreUpdateTag(group.tags),
 				key           : group.key,
-				localVersion,
+				localVersion  : decision.localVersion,
 				modHubID      : group.modHubID,
 				modHubReleased : remote.released ?? null,
+				modHubScreenshots : Array.isArray(remote.screenshots) ? remote.screenshots : [],
 				modIcon       : group.modIcon,
 				modName       : group.modName,
 				pageURL       : remote.url ?? group.sourceURL,
@@ -1484,7 +1954,9 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 			const filterText = filterParts.length === 0 ? '' : ` for ${filterParts.join(' and ')}`
 			const ignoredText = ignoredSkipped === 0 ? '' : ` ${ignoredSkipped} item(s) hidden by Ignore Updates.`
 			const tagText = tagSkipped + collectionSkipped === 0 ? '' : ` ${tagSkipped + collectionSkipped} Vault item(s) skipped by filter.`
-			setStatus(`${candidates.length} Vault update(s) found${filterText}.${ignoredText}${tagText}${skipped > 0 ? ` ${skipped} matching item(s) skipped because they have no supported update source.` : ''}`, candidates.length !== 0 ? 'warning' : 'success')
+			const failedChecks = sources.modhub.failures + sources.github.failures
+			const failureText = failedChecks === 0 ? '' : ` ${failedChecks} source checks failed; update results are incomplete. Run another scan after 5 minutes to retry temporary failures.`
+			setStatus(`${candidates.length} Vault update(s) found${filterText}.${ignoredText}${tagText}${skipped > 0 ? ` ${skipped} matching item(s) skipped because they have no supported update source.` : ''}${failureText}`, candidates.length !== 0 || failedChecks !== 0 ? 'warning' : 'success')
 		}
 		void window.vault_update_IPC.logPerformance({
 			candidates : candidates.length,
@@ -1492,15 +1964,19 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 			force,
 			groups : sourceGroups.length,
 			skipped : skipped + tagSkipped + ignoredSkipped + collectionSkipped,
+			sources,
 		})
+		if ( !wasStopped ) { window.taskCompletion.play({ failed : sources.modhub.failures + sources.github.failures }) }
 	} catch (err) {
 		setStatus(`Vault update check failed: ${err.message}`, 'danger')
+		window.UpdateRunReport.show('vaultUpdateStatus', 'Vault check report', [{ name : 'Scan', status : 'Failed', detail : err.message }])
 	} finally {
 		isRemoteCheckRunning = false
 		setUpdateCheckPaused(false)
 		// eslint-disable-next-line require-atomic-updates
 		isUpdateCheckStopped = false
 		setBusy(false)
+		hideUpdaterProgress()
 		updateSelectionText()
 	}
 }
@@ -1515,6 +1991,7 @@ async function downloadSelected() {
 			gameVersion : candidate.gameVersion,
 			modHubID   : candidate.modHubID,
 			modHubReleased : candidate.modHubReleased,
+			modHubScreenshots : candidate.modHubScreenshots ?? [],
 			modName    : candidate.modName,
 			sourceType : candidate.sourceType,
 			sourceURL  : candidate.sourceURL,
@@ -1526,10 +2003,13 @@ async function downloadSelected() {
 	const manualCount = selectedKeys.size - downloads.length
 	let refreshAfterDownload = false
 	setBusy(true, 'Saving update(s) to Vault...')
+	showUpdaterProgress('Saving updates to the Vault', `Downloading and checking ${downloads.length} selected mod file${downloads.length === 1 ? '' : 's'}.`, downloads.length)
+	updateUpdaterProgress({ current : 0, phase : 'downloading', total : downloads.length })
 	clearDownloadResults()
 	try {
 		const result = await window.vault_update_IPC.downloadToVaultSelected(downloads)
 		const results = Array.isArray(result?.results) ? result.results : []
+		window.UpdateRunReport.show('vaultUpdateStatus', 'Vault update report', results.map((item) => ({ detail : item.ok ? `Version ${item.version ?? ''}` : window.UpdateRunReport.error(item.error), name : item.modName, source : item.sourceType, status : item.ok ? 'Stored in Vault' : 'Failed' })), `${manualCount} selected items require manual download.${result?.error ? ` ${result.error}` : ''}`)
 		updatePackageMismatchStatesFromResults(results)
 		renderCandidates(lastSkippedCount)
 		renderDownloadResults(results)
@@ -1543,10 +2023,13 @@ async function downloadSelected() {
 		}
 		setStatus(`Stored ${result.count} update(s) in the Vault.${manualMessage} Matching collection updates will reuse these cached ZIPs when available. Use Refresh Vault update checks to rescan all sources.`, 'success')
 		refreshAfterDownload = true
+		window.taskCompletion.play(result)
 	} catch (err) {
 		setStatus(`Vault download failed: ${err.message}`, 'danger')
+		window.UpdateRunReport.show('vaultUpdateStatus', 'Vault update report', downloads.map((item) => ({ detail : err.message, name : item.modName, source : item.sourceType, status : 'Unconfirmed' })))
 	} finally {
 		setBusy(false)
+		hideUpdaterProgress()
 		updateSelectionText()
 		if ( refreshAfterDownload ) { await loadCandidates(false, false) }
 	}
@@ -1562,7 +2045,12 @@ window.addEventListener('DOMContentLoaded', () => {
 		setUpdateCheckPaused(!isUpdateCheckPaused)
 	})
 	byID('vaultUpdatesStop').addEventListener('click', stopUpdateChecks)
+	byID('vaultUpdateTaskDialog').addEventListener('cancel', (event) => event.preventDefault())
+	window.vault_update_IPC.receive('vault:updateTaskProgress', receiveUpdaterProgress)
 	byID('vaultIncludeIgnoredUpdates').addEventListener('change', () => loadCandidates(false, false))
+	byID('vaultUpdateManageIgnoreList').addEventListener('click', openUpdateIgnoreList)
+	byID('vaultUpdateIgnoreClose').addEventListener('click', () => byID('vaultUpdateIgnoreDialog').close())
+	byID('vaultUpdateIgnoreSearch').addEventListener('input', renderUpdateIgnoreList)
 	byID('vaultUpdateCollectionFilter').addEventListener('change', () => loadCandidates(false, false))
 	for ( const modeInput of document.querySelectorAll('input[name="vaultUpdateCustomTagMode"], input[name="vaultUpdateAutoTagMode"]') ) {
 		modeInput.addEventListener('change', () => loadCandidates(false, false))
@@ -1581,10 +2069,26 @@ window.addEventListener('DOMContentLoaded', () => {
 		if ( byID('vaultNoSourceDialog')?.open ) { reviewNoSourceRecords() }
 	})
 	byID('vaultUpdateStateFilter').addEventListener('change', applyNeedsReviewFilter)
+	byID('vaultUpdateSearch').addEventListener('input', applyNeedsReviewFilter)
+	byID('vaultUpdateSearchClear').addEventListener('click', () => {
+		byID('vaultUpdateSearch').value = ''
+		applyNeedsReviewFilter()
+		byID('vaultUpdateSearch').focus()
+	})
 	byID('vaultUpdateReviewNoSource').addEventListener('click', reviewNoSourceRecords)
-	byID('vaultNoSourceClose').addEventListener('click', () => { byID('vaultNoSourceDialog').close() })
+	byID('vaultNoSourceClose').addEventListener('click', () => {
+		selectedNoSourceRecord = null
+		hideNoSourceSaveFeedback()
+		byID('vaultNoSourceDialog').close()
+	})
+	byID('vaultNoSourceEditURL').addEventListener('input', (event) => updateNoSourceEditorHint(event.target.value))
+	byID('vaultNoSourceSaveURL').addEventListener('click', () => saveNoSourceURL(byID('vaultNoSourceEditURL').value))
+	byID('vaultNoSourceClearURL').addEventListener('click', () => saveNoSourceURL(''))
+	byID('vaultNoSourceOpenDetail').addEventListener('click', () => {
+		if ( selectedNoSourceRecord !== null ) { openNoSourceDetail(selectedNoSourceRecord) }
+	})
 	byID('vaultUpdatesDownloadSelected').addEventListener('click', downloadSelected)
-	byID('vaultUpdatesSelectAll').addEventListener('click', () => setAllSelections(true))
+	byID('vaultUpdateSelectAllVisible').addEventListener('click', () => setAllSelections(true))
 	byID('vaultUpdatesSelectReady').addEventListener('click', selectReadyUpdates)
 	byID('vaultUpdatesSelectNone').addEventListener('click', () => setAllSelections(false))
 	byID('vaultUpdatesOpenSelected').addEventListener('click', () => {
@@ -1597,5 +2101,6 @@ window.addEventListener('DOMContentLoaded', () => {
 		filter.addEventListener('change', applyNeedsReviewFilter)
 	}
 	byID('vaultUpdatesBack').addEventListener('click', () => window.vault_update_IPC.dispatchModManagement())
+	window.vault_update_IPC.receive('settings:sourceChanged', (payload) => { refreshNoSourceAfterSourceChange(payload) })
 	loadCandidates(false, false)
 })

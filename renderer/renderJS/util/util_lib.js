@@ -667,6 +667,344 @@ window.addEventListener('error', (e) => {
 	window.log.warning(e?.error?.stack)
 })
 
+function ensureModManagementIcons() {
+	if ( document.querySelector('link[href="inc/src/bootstrap-icons.css"]') !== null ) { return }
+	const iconLink = document.createElement('link')
+	iconLink.rel = 'stylesheet'
+	iconLink.href = 'inc/src/bootstrap-icons.css'
+	document.head.appendChild(iconLink)
+}
+
+function modManagementActions() {
+	return [
+		{
+			buttonClass : 'btn-info',
+			description : 'Browse base game vehicles, placeables, brands, categories, attachment joints, and fill types.',
+			icon : 'bi-book',
+			label : 'Base Game Browser',
+			target : 'basegame',
+		},
+		{
+			buttonClass : 'btn-secondary',
+			description : 'Open and filter the Farming Simulator log file.',
+			icon : 'bi-file-earmark-text',
+			label : 'Game Log',
+			target : 'gamelog',
+		},
+		{
+			buttonClass : 'btn-secondary',
+			description : 'Manage local save games and save game backups.',
+			icon : 'bi-folder2-open',
+			label : 'Save Game Manager',
+			target : 'savemanage',
+		},
+		{
+			buttonClass : 'btn-secondary',
+			description : 'Compare a save folder with its backups to track when mods changed.',
+			icon : 'bi-clock-history',
+			label : 'Save Game Mod Tracker',
+			target : 'savetrack',
+		},
+		{
+			buttonClass : 'btn-secondary',
+			description : 'Back up, view, and restore inputBinding.xml configurations.',
+			icon : 'bi-controller',
+			label : 'Input Bindings',
+			target : 'input',
+		},
+		{
+			buttonClass : 'btn-warning',
+			description : 'Check monitored collections and apply available updates.',
+			icon : 'bi-arrow-repeat',
+			label : 'Check Collection Updates',
+			target : 'update_candidates',
+		},
+		{
+			buttonClass : 'btn-warning',
+			description : 'Check stored Vault ZIPs and save newer supported versions into the Vault.',
+			icon : 'bi-database-down',
+			label : 'Check Vault Updates',
+			target : 'vault_update',
+		},
+		{
+			buttonClass : 'btn-secondary',
+			description : 'Browse stored ZIPs, notes, categories, and cleanup tools.',
+			icon : 'bi-database',
+			label : 'Mod Vault',
+			target : 'vault',
+		},
+		{
+			buttonClass : 'btn-success',
+			description : 'Export or import a lightweight collection manifest.',
+			icon : 'bi-box-arrow-up-right',
+			label : 'Share or Import a Collection',
+			target : 'manifest',
+		},
+		{
+			buttonClass : 'btn-secondary',
+			description : 'Create, compare, restore, or remove collection backup manifests.',
+			icon : 'bi-archive',
+			label : 'Collection Backups',
+			target : 'backups',
+		},
+		{
+			buttonClass : 'btn-secondary',
+			description : 'Review recent add, update, copy, restore, and disable activity.',
+			icon : 'bi-clock-history',
+			label : 'Recent Collection Changes',
+			target : 'recent_changes',
+		},
+	]
+}
+
+function ensureModManagementStyles() {
+	if ( document.getElementById('maModManagementStyles') !== null ) { return }
+	const style = document.createElement('style')
+	style.id = 'maModManagementStyles'
+	style.textContent = `
+		.ma-management-rail-tip { display: block; }
+		.ma-management-rail-button {
+			display: flex;
+			width: 100%;
+			min-height: 70px;
+			flex-direction: column;
+			gap: 0.25rem;
+			align-items: center;
+			justify-content: center;
+			padding: 0.4rem 0.25rem;
+			white-space: normal;
+			font-size: 0.78rem;
+			line-height: 1.1;
+			text-align: center;
+		}
+		.ma-management-rail-button .bi {
+			font-size: 1.65rem;
+			line-height: 1;
+		}
+		.ma-management-start-logo {
+			background-image: url("img/icon.ico");
+			background-position: center;
+			background-repeat: no-repeat;
+			background-size: contain;
+			display: block;
+			flex: 0 0 auto;
+			height: 2.5rem;
+			width: 2.5rem;
+		}
+		.ma-management-menu-action {
+			--ma-menu-accent: var(--bs-secondary);
+			background: var(--bs-tertiary-bg);
+			border: var(--bs-border-width) solid var(--bs-border-color);
+			border-left: 0.35rem solid var(--ma-menu-accent);
+			border-radius: var(--bs-border-radius);
+			color: var(--bs-body-color);
+			display: flex;
+			align-items: center;
+			gap: 0.75rem;
+			min-height: 3.35rem;
+			padding: 0.45rem 0.6rem;
+			text-align: left;
+			width: 100%;
+		}
+		.ma-management-menu-action:hover {
+			background: var(--bs-secondary-bg);
+			border-color: var(--bs-border-color);
+			border-left-color: var(--ma-menu-accent);
+			color: var(--bs-body-color);
+		}
+		.ma-management-menu-action .bi {
+			color: var(--ma-menu-accent);
+			flex: 0 0 1.6rem;
+			font-size: 1.3rem;
+			line-height: 1;
+			text-align: center;
+		}
+		.ma-management-menu-text {
+			flex: 1 1 auto;
+			min-width: 0;
+		}
+		.ma-management-menu-title,
+		.ma-management-menu-description {
+			display: block;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+		}
+		.ma-management-menu-title {
+			font-size: 1rem;
+			font-weight: 600;
+			line-height: 1.25;
+		}
+		.ma-management-menu-description {
+			color: var(--bs-secondary-color);
+			font-size: 0.82rem;
+			line-height: 1.2;
+		}
+		.ma-management-menu-chevron {
+			color: var(--bs-secondary-color);
+			flex: 0 0 auto;
+			font-size: 1.25rem;
+		}
+		.ma-management-menu-action.btn-info { --ma-menu-accent: var(--bs-info); }
+		.ma-management-menu-action.btn-secondary { --ma-menu-accent: var(--bs-secondary); }
+		.ma-management-menu-action.btn-warning { --ma-menu-accent: var(--bs-warning); }
+		.ma-management-menu-action.btn-success { --ma-menu-accent: var(--bs-success); }
+		.ma-management-menu-section {
+			border-top: var(--bs-border-width) solid var(--bs-border-color);
+			padding-top: 0.55rem;
+		}
+		.ma-management-menu-section + .ma-management-menu-section {
+			margin-top: 0.55rem;
+		}
+		.ma-management-menu-heading {
+			color: var(--bs-secondary-color);
+			font-size: 0.72rem;
+			font-weight: 700;
+			letter-spacing: 0.04em;
+			margin: 0 0 0.35rem 0;
+			text-transform: uppercase;
+		}
+		.ma-management-menu-list {
+			display: flex;
+			flex-direction: column;
+			gap: 0.4rem;
+		}
+		@media (max-width: 1100px) {
+			.ma-management-rail-tip { flex: 1 1 11rem; }
+			.ma-management-rail-button { min-height: 52px; }
+		}
+	`
+	document.head.appendChild(style)
+}
+
+function createModManagementButton() {
+	const button = document.createElement('button')
+	button.className = 'btn btn-sm btn-warning ma-management-rail-button'
+	button.type = 'button'
+	button.title = 'Menu: open shortcuts for base game data, collection updates, Vault tools, sharing, backups, and recent changes.'
+	button.innerHTML = '<span aria-hidden="true" class="ma-management-start-logo"></span><span>Menu</span>'
+	button.addEventListener('click', () => {
+		const canvas = MA.byId('modManagementCanvas')
+		if ( typeof window.bootstrap === 'undefined' || canvas === null ) { return }
+		window.bootstrap.Offcanvas.getOrCreateInstance(canvas).show()
+	})
+	return button
+}
+
+function bindManagementDispatchButtons() {
+	for ( const button of document.querySelectorAll('[data-ma-dispatch-window]') ) {
+		if ( button.dataset.maDispatchBound === 'true' ) { continue }
+		button.dataset.maDispatchBound = 'true'
+		button.addEventListener('click', () => {
+			window.operations.dispatch(button.dataset.maDispatchWindow)
+		})
+	}
+}
+
+function addModManagementButton() {
+	const existingButton = document.getElementById('mainModManagementButton')
+	if ( existingButton !== null ) {
+		existingButton.title = 'Menu: open shortcuts for base game data, collection updates, Vault tools, sharing, backups, and recent changes.'
+		existingButton.addEventListener('click', () => {
+			const canvas = MA.byId('modManagementCanvas')
+			if ( typeof window.bootstrap === 'undefined' || canvas === null ) { return }
+			window.bootstrap.Offcanvas.getOrCreateInstance(canvas).show()
+		})
+		return
+	}
+
+	const actionRail = document.querySelector('[class*="action-rail"]')
+	const button = createModManagementButton()
+	if ( actionRail !== null ) {
+		const wrapper = document.createElement('span')
+		wrapper.className = 'ma-management-rail-tip'
+		wrapper.appendChild(button)
+		actionRail.prepend(wrapper)
+	}
+}
+
+function createModManagementCanvas() {
+	const canvas = document.createElement('div')
+	canvas.className = 'offcanvas offcanvas-start w-50'
+	canvas.id = 'modManagementCanvas'
+	canvas.tabIndex = -1
+	canvas.style.webkitAppRegion = 'no-drag'
+	canvas.setAttribute('aria-labelledby', 'modManagementCanvasLabel')
+	canvas.innerHTML = `
+		<div class="offcanvas-header justify-content-start" style="-webkit-app-region: drag;">
+			<button type="button" style="-webkit-app-region: no-drag; z-index: 1;" class="btn btn-secondary" data-bs-dismiss="offcanvas" aria-label="Close"><i class="bi-x-lg"></i></button>
+			<h5 class="offcanvas-title ps-3 mb-0" id="modManagementCanvasLabel">Menu</h5>
+		</div>
+		<div class="offcanvas-body full-scroll">
+			<div id="modManagementCanvasActions"></div>
+		</div>
+	`
+	const actions = canvas.querySelector('#modManagementCanvasActions')
+	const menuActions = modManagementActions()
+	const menuSections = [
+		{
+			actions : menuActions.slice(0, 5),
+			label : 'Reference tools',
+		},
+		{
+			actions : menuActions.slice(5),
+			label : 'MOD MAINTENANCE',
+		},
+	]
+	for ( const section of menuSections ) {
+		const sectionNode = document.createElement('section')
+		sectionNode.className = 'ma-management-menu-section'
+		sectionNode.innerHTML = `
+			<p class="ma-management-menu-heading">${section.label}</p>
+			<div class="ma-management-menu-list"></div>
+		`
+		const listNode = sectionNode.querySelector('.ma-management-menu-list')
+		for ( const action of section.actions ) {
+			const button = document.createElement('button')
+			button.className = `btn ${action.buttonClass} ma-management-menu-action`
+			button.dataset.dispatchWindow = action.target
+			button.type = 'button'
+			button.innerHTML = `
+				<i class="bi ${action.icon}" aria-hidden="true"></i>
+				<span class="ma-management-menu-text">
+					<span class="ma-management-menu-title">${action.label}</span>
+					<span class="ma-management-menu-description">${action.description}</span>
+				</span>
+				<span class="ma-management-menu-chevron" aria-hidden="true">&rsaquo;</span>
+			`
+			listNode.appendChild(button)
+		}
+		actions.appendChild(sectionNode)
+	}
+	canvas.addEventListener('click', (event) => {
+		const actionButton = event.target.closest('.ma-management-menu-action')
+		if ( actionButton === null ) { return }
+		const dispatchWindow = () => { window.operations.dispatch(actionButton.dataset.dispatchWindow) }
+		if ( typeof window.bootstrap === 'undefined' ) {
+			dispatchWindow()
+			return
+		}
+		const offcanvas = window.bootstrap.Offcanvas.getOrCreateInstance(canvas)
+		if ( canvas.classList.contains('show') ) {
+			canvas.addEventListener('hidden.bs.offcanvas', dispatchWindow, { once : true })
+			offcanvas.hide()
+			return
+		}
+		dispatchWindow()
+	})
+	document.body.appendChild(canvas)
+}
+
+function setupModManagementMenu() {
+	if ( window.operations?.dispatch === undefined ) { return }
+	if ( document.getElementById('modManagementCanvas') !== null ) { return }
+	ensureModManagementIcons()
+	ensureModManagementStyles()
+	createModManagementCanvas()
+	addModManagementButton()
+	bindManagementDispatchButtons()
+}
+
 // MARK: PAGE LOAD
 window.addEventListener('DOMContentLoaded', () => {
 	window.settings.get('show_tooltips').then((value) => {
@@ -680,6 +1018,7 @@ window.addEventListener('DOMContentLoaded', () => {
 	MA.start()
 
 	I18N.refresh()
+	setupModManagementMenu()
 
 	const newConsole = ((oldConsole) => {
 		return {

@@ -22,11 +22,13 @@
 	<script src="renderJS/util/util_lib.js"></script>
 	<script src="renderJS/main_ui.js"></script>
 	<script src="renderJS/main_ui_lib.js"></script>
+	<script src="renderJS/main_find_panel.js"></script>
 	<script>
 		document.onkeydown = function(event) {
 			const evt = event || window.event
 			if (evt.code === 'F5' ) { window.main_IPC.folder.reload() }
-			if (evt.code === 'F1' ) { window.main_IPC.dispatch('help') }
+			if (evt.code === 'F1' ) { window.main_IPC.dispatch('about') }
+			if (evt.code === 'F3' ) { window.dispatchEvent(new CustomEvent('main-find-all:open')) }
 		}
 	</script>
 	<style>
@@ -54,11 +56,6 @@
 		}
 
 		.scroll_col, .scroll_mod { width: 6px; }
-
-		/* #display_mod_container { margin-top: 10.9rem; } */
-		/* #moveButtons {
-			position: fixed;
-		} */
 
 		.issue_badges .badge {
 			font-weight: 400;
@@ -104,22 +101,6 @@
 		body[data-version="15"] .bdg_no_fs15 { display : none }
 		body[data-version="13"] .bdg_no_fs13 { display : none }
 
-		body[data-version="17"] #topBar-basegame { display : none }
-		body[data-version="15"] #topBar-basegame { display : none }
-		body[data-version="13"] #topBar-basegame { display : none }
-
-		body[data-version="17"] #topBar-savetrack { display : none }
-		body[data-version="15"] #topBar-savetrack { display : none }
-		body[data-version="13"] #topBar-savetrack { display : none }
-
-		body[data-version="17"] #topBar-savemanage { display : none }
-		body[data-version="15"] #topBar-savemanage { display : none }
-		body[data-version="13"] #topBar-savemanage { display : none }
-
-		body[data-version="17"] #topBar-input { display : none }
-		body[data-version="15"] #topBar-input { display : none }
-		body[data-version="13"] #topBar-input { display : none }
-
 		.btn-check:checked+.btn.btn-selected-mods { background-color: #229b69; }
 
 		.mastHead > .ver {
@@ -142,6 +123,321 @@
 			color           : var(--bs-info-text-emphasis);
 			outline         : none;
 			text-decoration : underline;
+		}
+		.app-confirm-message {
+			white-space: pre-wrap;
+		}
+		.main-app-shell {
+			background: var(--bs-body-bg);
+		}
+		.main-topbar {
+			-webkit-app-region : drag;
+			align-items        : center;
+			background         : color-mix(in srgb, var(--bs-body-bg) 88%, var(--bs-primary) 12%);
+			border-bottom      : var(--bs-border-width) solid var(--bs-border-color);
+			display           : grid;
+			grid-template-columns: minmax(18rem, 1fr) auto;
+			gap               : 1rem;
+			min-height        : 5.4rem;
+			padding           : .75rem 1rem;
+		}
+		.main-topbar-actions {
+			-webkit-app-region : no-drag;
+			align-items        : center;
+			display            : flex;
+			flex-wrap          : wrap;
+			gap                : .35rem;
+			justify-content    : end;
+			padding-right      : 12.5rem;
+		}
+		.main-topbar-actions .btn {
+			border-color : rgba(var(--bs-secondary-rgb), .35);
+			min-height   : 2.25rem;
+		}
+		.main-workspace {
+			display               : grid;
+			gap                   : .75rem;
+			grid-template-columns : 17rem minmax(0, 1fr);
+			min-height            : 0;
+			padding               : .75rem;
+		}
+		.main-action-rail,
+		.main-content-panel {
+			background    : color-mix(in srgb, var(--bs-body-bg) 92%, var(--bs-secondary-bg) 8%);
+			border        : var(--bs-border-width) solid var(--bs-border-color);
+			border-radius : .5rem;
+			min-height    : 0;
+		}
+		.main-action-rail {
+			display        : flex;
+			flex-direction : column;
+			gap            : .75rem;
+			overflow       : hidden;
+			padding        : .75rem;
+		}
+		.main-game-badge {
+			align-items     : center;
+			border-bottom   : var(--bs-border-width) solid var(--bs-border-color);
+			display         : flex;
+			gap             : .75rem;
+			justify-content : center;
+			padding-bottom  : .75rem;
+		}
+		.main-game-badge#multi_version_button {
+			cursor : pointer;
+		}
+		.main-rail-section {
+			display        : flex;
+			flex-direction : column;
+			gap            : .5rem;
+		}
+		.main-rail-section-collections {
+			flex       : 1 1 auto;
+			min-height : 0;
+		}
+		.main-rail-button {
+			align-items     : center;
+			display         : flex;
+			gap             : .55rem;
+			justify-content : flex-start;
+			min-height      : 2.75rem;
+			text-align      : left;
+			width           : 100%;
+		}
+		.main-rail-button i {
+			font-size : 1.25rem;
+			width     : 1.5rem;
+		}
+		.main-start-button {
+			justify-content : center;
+			min-height      : 4.6rem;
+		}
+		.main-start-logo,
+		.ma-management-start-logo {
+			background-image    : url("img/icon.ico");
+			background-position : center;
+			background-repeat   : no-repeat;
+			background-size     : contain;
+			display             : block;
+			flex                : 0 0 auto;
+			height              : 2.5rem;
+			width               : 2.5rem;
+		}
+		.main-content-panel {
+			display        : flex;
+			flex-direction : column;
+			overflow       : hidden;
+		}
+		.main-list-toolbar {
+			border-bottom : var(--bs-border-width) solid var(--bs-border-color);
+			padding       : .75rem;
+		}
+		.main-folder-toolbar {
+			align-items           : center;
+			display               : grid;
+			gap                   : .6rem;
+			grid-template-columns : repeat(3, minmax(9rem, 1fr));
+			margin-bottom         : .75rem;
+		}
+		.main-folder-toolbar .btn {
+			align-items     : center;
+			display         : flex;
+			gap             : .55rem;
+			justify-content : center;
+			min-height      : 2.5rem;
+		}
+		.main-folder-toolbar .btn i {
+			font-size : 1.15rem;
+		}
+		.main-filter-strip {
+			align-items           : center;
+			display               : grid;
+			gap                   : .6rem;
+			grid-template-columns : minmax(14rem, 1fr) auto auto auto auto;
+		}
+		.main-find-all-button {
+			align-items : center;
+			display     : inline-flex;
+			gap         : .35rem;
+			white-space : nowrap;
+		}
+		.main-find-canvas {
+			--bs-offcanvas-width : min(58rem, calc(100vw - 2rem));
+			background           : color-mix(in srgb, var(--bs-body-bg) 94%, var(--bs-secondary-bg) 6%);
+		}
+		.main-find-header {
+			background    : color-mix(in srgb, var(--bs-body-bg) 90%, var(--bs-primary) 10%);
+			border-bottom : var(--bs-border-width) solid var(--bs-border-color);
+		}
+		.main-find-results {
+			border        : var(--bs-border-width) solid var(--bs-border-color);
+			border-radius : var(--bs-border-radius);
+			flex          : 1 1 auto;
+			min-height    : 0;
+			overflow-y    : auto;
+		}
+		.main-find-table {
+			margin-bottom : 0;
+		}
+		.main-find-table td {
+			vertical-align : middle;
+		}
+		.main-find-icon {
+			height     : 3.5rem;
+			object-fit : contain;
+			width      : 3.5rem;
+		}
+		.main-find-collection {
+			cursor          : pointer;
+			text-decoration : underline dotted;
+		}
+		.main-find-collection:hover {
+			color : var(--bs-info-text-emphasis);
+		}
+		.main-advanced-filter-panel {
+			background    : var(--bs-tertiary-bg);
+			border        : var(--bs-border-width) solid var(--bs-border-color);
+			border-radius : var(--bs-border-radius);
+			grid-column   : 1 / -1;
+			padding       : .75rem;
+		}
+		.main-advanced-filter-header {
+			align-items     : flex-start;
+			border-bottom   : var(--bs-border-width) solid var(--bs-border-color);
+			display         : flex;
+			gap             : 1rem;
+			justify-content : space-between;
+			margin-bottom   : .65rem;
+			padding-bottom  : .65rem;
+		}
+		.main-tag-filter-help {
+			background    : var(--bs-body-bg);
+			border        : var(--bs-border-width) solid var(--bs-border-color);
+			border-radius : var(--bs-border-radius);
+			margin-bottom : .65rem;
+			padding       : .65rem .75rem;
+		}
+		.main-selected-summary {
+			min-width : 9rem;
+		}
+		.main-mod-list {
+			flex       : 1 1 auto;
+			min-height : 0;
+			overflow-anchor : none;
+			padding    : .5rem;
+		}
+		.main-mod-list #mod-collections {
+			border-color : var(--bs-border-color)!important;
+			margin       : 0!important;
+			overflow-anchor : none;
+		}
+		.main-mod-list .mod-row {
+			content-visibility    : auto;
+			contain-intrinsic-size : auto 5.25rem;
+			overflow-anchor       : none;
+		}
+		.main-virtual-spacer {
+			overflow-anchor : none;
+		}
+		.main-mod-row-actions {
+			min-width : 12rem;
+			width     : 12rem;
+		}
+		.main-mod-row-actions .btn {
+			--bs-btn-bg              : #22384f;
+			--bs-btn-border-color    : #3f5872;
+			--bs-btn-color           : #f1f5f9;
+			--bs-btn-hover-bg        : #2d4964;
+			--bs-btn-hover-border-color : #5a7896;
+			--bs-btn-hover-color     : #fff;
+			--bs-btn-active-bg       : #1d3146;
+			--bs-btn-active-border-color : #6c8aaa;
+			--bs-btn-active-color    : #fff;
+			box-shadow               : inset 0 0 0 1px rgba(255,255,255,.04), 0 0 0 .08rem rgba(80,120,160,.16);
+			min-width                : 5.5rem;
+		}
+		.mod-row.mod-disabled {
+			opacity : .55;
+		}
+		.main-mod-icon {
+			aspect-ratio : 1 / 1;
+			height       : 4rem;
+			object-fit    : contain;
+			width        : 4rem;
+		}
+		.main-mod-icon-lazy {
+			background : var(--bs-tertiary-bg);
+			opacity    : .55;
+		}
+		.main-mod-list.main-list-scrolling .issue_badges,
+		.main-mod-list.main-list-scrolling .main-mod-row-actions {
+			visibility : hidden;
+		}
+		.main-side-title {
+			border-bottom  : var(--bs-border-width) solid var(--bs-border-color);
+			color          : var(--bs-secondary-color);
+			font-size      : .82rem;
+			font-weight    : 700;
+			letter-spacing : .02em;
+			padding-bottom : .5rem;
+			text-transform : uppercase;
+		}
+		.rail-collection-list {
+			display        : flex;
+			flex-direction : column;
+			gap            : .35rem;
+			flex           : 1 1 auto;
+			min-height     : 0;
+			overflow-y     : auto;
+			padding-right   : .15rem;
+		}
+		.rail-collection-row {
+			align-items           : center;
+			background            : transparent;
+			border                : var(--bs-border-width) solid var(--bs-border-color);
+			border-radius         : .35rem;
+			color                 : var(--bs-body-color);
+			cursor                : pointer;
+			display               : grid;
+			gap                   : .5rem;
+			grid-template-columns : auto minmax(0, 1fr) auto;
+			padding               : .55rem .6rem;
+			text-align            : left;
+			width                 : 100%;
+		}
+		.rail-collection-row:hover {
+			border-color : var(--bs-info);
+		}
+		.rail-collection-row.collection-selected {
+			background   : rgba(var(--bs-info-rgb), 0.08);
+			border-color : var(--bs-info);
+			box-shadow   : inset 0.25rem 0 0 var(--bs-info);
+		}
+		.rail-collection-row .collection-icon {
+			flex   : 0 0 2.35rem;
+			height : 2.35rem;
+			width  : 2.35rem;
+		}
+		.rail-collection-row .collection-icon svg {
+			display : block;
+			height  : 100%;
+			width   : 100%;
+		}
+		.rail-collection-row .collection-name {
+			font-weight   : 600;
+			overflow      : hidden;
+			text-overflow : ellipsis;
+			white-space   : nowrap;
+		}
+		.rail-collection-row .collection-meta {
+			color         : var(--bs-secondary-color);
+			font-size     : .82rem;
+			overflow      : hidden;
+			text-overflow : ellipsis;
+			white-space   : nowrap;
+		}
+		.main-footer-compact {
+			min-height : 2.75rem;
 		}
 
 		@media screen and (max-width: 1019px) {
@@ -205,18 +501,6 @@
 			--bs-btn-disabled-border-color: #6c757d;
 			--bs-btn-padding-y: 0.175rem;
 		}
-		#moveButtons i18n-text {
-			--bs-text-opacity      : 1;
-			border-radius          : var(--bs-border-radius-lg)!important;
-			color                  : rgba(var(--bs-white-rgb),var(--bs-text-opacity))!important;
-			flex                   : 1 1 auto!important;
-			--bs-btn-padding-y     : 0.25rem;
-			--bs-btn-padding-x     : 0.5rem;
-			--bs-btn-font-size     : 0.875rem;
-			--bs-btn-border-radius : 0.25rem;
-			font-size              : 0.75em;
-			align-content          : space-around!important;
-		}
 		.mod-folder-overlay {
 			color     : rgb(175 165 141);
 			font-size : 18px;
@@ -237,9 +521,9 @@
 		}
 
 		.bg-mod-selected {
-			--bs-bg-opacity: 0.80;
-			background-color: rgba(var(--bs-success-rgb),var(--bs-bg-opacity))!important;
-			color: white;
+			background   : rgba(var(--bs-info-rgb), 0.08)!important;
+			border-color : var(--bs-info)!important;
+			box-shadow   : inset 0.25rem 0 0 var(--bs-info);
 		}
 
 		.pref-danger {
@@ -294,155 +578,150 @@
 			text-shadow: 0 1px 2px #000;
 			pointer-events: none;
 		}
+		.file-op-mini {
+			position: fixed;
+			right: 1.25rem;
+			bottom: 1.25rem;
+			width: min(24rem, calc(100vw - 2.5rem));
+			z-index: 1045;
+			border: 1px solid var(--bs-border-color);
+			box-shadow: 0 0.75rem 2rem rgba(0, 0, 0, 0.45);
+			cursor: pointer;
+			-webkit-app-region: no-drag;
+		}
+		.file-op-mini:hover {
+			border-color: rgba(var(--bs-info-rgb), 0.75);
+		}
 
 	</style>
 	
 </head>
-<body class="d-flex flex-column vh-100 fsg-back-1 std-scroll" id="background_target" data-bs-theme="dark" style="-webkit-app-region: no-drag;">
+<body class="d-flex flex-column vh-100 std-scroll main-app-shell" id="background_target" data-bs-theme="dark" style="-webkit-app-region: no-drag;">
 	<div class="container-fluid d-flex flex-column vh-100 px-0 user-select-none overflow-hidden" id="drag_target">
-		<div class="pt-0 bg-body" id="main-header">
-			<div class="row w-100 mb-1">
-				<div class="col-12 mt-2" style="-webkit-app-region: drag;">
-					<h2 class="ps-2 mastHead">
-						<i18n-text data-key="app_name"></i18n-text>
-						<button type="button" id="appVersionLink" class="ver app-version-link" title="Open this release on GitHub">
-							<i18n-text data-key="app_version"></i18n-text>
-						</button>
-					</h2>
-				</div>
-				<div class="m-0 p-0 btn-group-win_ui d-flex justify-content-end" style="position:absolute; -webkit-app-region: no-drag;">
-					<button type="button" class="btn" id="topBar-launch">
-						<i18n-text data-key="game_icon"></i18n-text>
-						<i18n-text data-key="launch_game" class="fw-semibold"></i18n-text>
-						<span class="ps-2 text-danger d-inline-flex" style="--bs-text-opacity: 0.7;" id="gameRunningBubble"><i class="align-self-center bi bi-circle-fill small"></i></span>
+		<div class="main-topbar" id="main-header">
+			<div class="min-w-0" style="-webkit-app-region: drag;">
+				<h2 class="m-0 mastHead">
+					<i18n-text data-key="app_name"></i18n-text>
+					<button type="button" id="appVersionLink" class="ver app-version-link" title="Open this release on GitHub">
+						<i18n-text data-key="app_version"></i18n-text>
 					</button>
-					<i18n-text type="button" class="btn text-info d-none" id="topBar-update" data-key="update_ready"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-basegame" data-key="base_game_data"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-savetrack" data-key="savegame_track"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-savemanage" data-key="savegame_manage"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-input" data-key="input_manage"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-find" data-key="search_all"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-gamelog" data-key="button_gamelog"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-preferences" data-key="preferences_button"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-help" data-key="help_button"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-mini" data-key="mini_mode_button"></i18n-text>
-					<i18n-text type="button" class="btn" id="topBar-tray" data-key="min_tray_button"></i18n-text>
-				</div>
+				</h2>
 			</div>
-
-			<div class="row border-bottom g-0 d-flex align-items-center">
-				<div class="col-1 p-1" id="multi_version_button" data-bs-toggle="offcanvas" data-bs-target="#offcanvas-version">
+			<div class="main-topbar-actions">
+				<button type="button" class="btn btn-sm btn-outline-secondary" id="topBar-launch">
+					<i18n-text data-key="game_icon"></i18n-text>
+					<i18n-text data-key="launch_game" class="fw-semibold"></i18n-text>
+					<span class="ps-2 text-danger d-inline-flex" style="--bs-text-opacity: 0.7;" id="gameRunningBubble"><i class="align-self-center bi bi-circle-fill small"></i></span>
+				</button>
+				<i18n-text type="button" class="btn btn-sm btn-outline-info d-none" id="topBar-update" data-key="update_ready"></i18n-text>
+				<i18n-text type="button" class="btn btn-sm btn-outline-secondary" id="topBar-preferences" data-key="preferences_button"></i18n-text>
+				<button type="button" class="btn btn-sm btn-outline-secondary" id="topBar-about">About</button>
+			</div>
+		</div>
+		
+		<div class="main-workspace flex-grow-1 overflow-hidden" id="display_mod_container">
+			<aside class="main-action-rail" aria-label="Collection controls">
+				<div class="main-game-badge" id="multi_version_button" data-bs-toggle="offcanvas" data-bs-target="#offcanvas-version">
 					<i18n-text data-key="game_icon_lg"></i18n-text>
+					<div>
+						<div class="fw-semibold">Game version</div>
+						<div class="small text-body-secondary">Click to change</div>
+					</div>
 				</div>
-				<div class="col">
-					<div class="row px-3 pt-1 pb-2 gx-3"><!-- collection management -->
-						<div class="col">
-							<div class="btn-group btn-group-sm d-flex h-100" role="group">
-								<button type="button" style="line-height: 1.1em" data-bs-placement="bottom" id="folderAddButton" class="btn btn-outline-success"><i class="bi bi-folder-plus"></i> <i18n-text class="small" data-key="folder_add"></i18n-text></button>
-								<button type="button" style="line-height: 1.1em" data-bs-placement="bottom" id="folderEditButton" class="btn btn-outline-primary"><i class="bi bi-folder"></i> <i18n-text class="small" data-key="folder_edit"></i18n-text></button>
-								<button type="button" style="line-height: 1.1em" data-bs-placement="bottom" id="folderReloadButton" class="btn btn-outline-secondary position-relative"><i class="bi bi-arrow-repeat"></i> <i18n-text class="small" data-key="folder_refresh"></i18n-text><span id="dirty_folders" class="d-none position-absolute top-0 start-100 translate-middle p-1 bg-danger border border-light rounded-circle"></span></button>
-							</div>
-						</div>
-						<div class="col">
-							<div class="input-group input-group-sm w-100 h-100">
-								<select class="form-select" id="collectionSelect"></select>
-								<i18n-text class="text-white btn btn-warning" type="button" data-bs-placement="bottom" id="collectButtonActive" data-key="list-active"></i18n-text>
-								<i18n-text class="text-white btn btn-danger" type="button" data-bs-placement="bottom" id="collectButtonInActive" data-key="list-none"></i18n-text>
-							</div>
-						</div>
-					</div><!-- end: collection management-->
 
-					<div class="row py-2 px-3 border-top gx-3"><!-- filters -->
-						<div class="col">
-							<div class="input-group input-group-sm mb-0">
-								<select class="form-select" id="modFindType"><option selected>...</option></select>
-								<input type="text" id="filter_input" class="form-control mod-row-filter rounded-end w-50">
-								<span id="filter_clear" class="form-control-clear bi bi-eraser form-control-feedback position-absolute d-none" style="right:10px; cursor:pointer; z-index:100; top:calc( 50% - 10px);"></span>
-							</div>
+				<div class="main-rail-section border-top pt-3">
+					<div class="main-side-title">Tools</div>
+					<button type="button" id="mainModManagementButton" class="btn btn-warning main-rail-button main-start-button">
+						<span class="main-start-logo" aria-hidden="true"></span>
+						<span class="small">Menu</span>
+					</button>
+					<button type="button" id="keybindReviewButton" class="btn btn-outline-info main-rail-button" title="Review the key bindings declared by mods in the selected collection.">
+						<i class="bi bi-keyboard fs-4" aria-hidden="true"></i>
+						<span class="small">Keybind review</span>
+					</button>
+					<button type="button" id="modHubDownloaderButton" class="btn btn-outline-success main-rail-button" title="Review ModHub links and download mods that are not already in the Vault, one at a time.">
+						<i class="bi bi-cloud-download fs-4" aria-hidden="true"></i>
+						<span class="small">ModHub downloader</span>
+					</button>
+				</div>
+				<div class="main-rail-section main-rail-section-collections border-top pt-3">
+					<div class="d-flex align-items-center justify-content-between">
+						<div class="main-side-title flex-grow-1 mb-0">Collections</div>
+						<span class="badge text-bg-secondary" id="railCollectionCount">0</span>
+					</div>
+					<div class="rail-collection-list" id="railCollectionList">
+						<div class="small text-body-secondary">Loading collections...</div>
+					</div>
+				</div>
+			</aside>
+
+			<main class="main-content-panel">
+				<div class="main-list-toolbar">
+					<select class="d-none" id="collectionSelect"></select>
+					<div class="main-folder-toolbar">
+						<button type="button" data-bs-placement="bottom" id="folderAddButton" class="btn btn-sm btn-outline-success"><i class="bi bi-folder-plus"></i> <i18n-text class="small" data-key="folder_add"></i18n-text></button>
+						<button type="button" data-bs-placement="bottom" id="folderEditButton" class="btn btn-sm btn-outline-primary"><i class="bi bi-pencil-fill"></i> <i18n-text class="small" data-key="folder_edit"></i18n-text></button>
+						<button type="button" data-bs-placement="bottom" id="folderReloadButton" class="btn btn-sm btn-outline-secondary position-relative"><i class="bi bi-arrow-repeat"></i> <i18n-text class="small" data-key="folder_refresh"></i18n-text><span id="dirty_folders" class="d-none position-absolute top-0 start-100 translate-middle p-1 bg-danger border border-light rounded-circle"></span></button>
+						<button type="button" data-bs-placement="bottom" id="batchDisableSelected" class="btn btn-sm btn-outline-warning" title="Disable every checked enabled ZIP mod in the current collection." disabled><i class="bi bi-slash-circle"></i> <span class="small">Disable checked</span></button>
+						<button type="button" data-bs-placement="bottom" id="batchEnableSelected" class="btn btn-sm btn-outline-success" title="Re-enable every checked disabled ZIP mod in the current collection." disabled><i class="bi bi-check-circle"></i> <span class="small">Enable checked</span></button>
+						<button type="button" data-bs-placement="bottom" id="disabledOnlyToggle" class="btn btn-sm btn-outline-info" title="Show only disabled mods in the current collection."><i class="bi bi-funnel"></i> <span class="small">Disabled only</span></button>
+					</div>
+					<div class="main-filter-strip"><!-- filters -->
+						<div class="input-group input-group-sm mb-0 flex-grow-1">
+							<select class="form-select" id="modFindType"><option selected>...</option></select>
+							<input type="text" id="filter_input" class="form-control mod-row-filter rounded-end w-50">
+							<span id="filter_clear" class="form-control-clear bi bi-eraser form-control-feedback position-absolute d-none" style="right:10px; cursor:pointer; z-index:100; top:calc( 50% - 10px);"></span>
 						</div>
-						<div class="col col-auto">
-							<select class="form-select form-select-sm" id="modSortOrder"><option selected>...</option></select>
+						<select class="form-select form-select-sm w-auto" id="modSortOrder"><option selected>...</option></select>
+						<button type="button" class="btn btn-sm btn-outline-secondary position-relative" id="advancedFilterToggle" aria-expanded="false" title="Show tag filters and other less common filters.">
+							<i class="bi bi-sliders"></i>
+							<span class="small">Advanced filters</span>
+							<span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-body-secondary shadow text-body" id="tag_filter_full_count">0</span>
+						</button>
+						<button type="button" class="btn btn-sm btn-outline-info main-find-all-button" id="mainFindAllButton" title="Search all collections for the text in the search box.">
+							<i class="bi bi-search"></i>
+							<span class="small">Search all</span>
+						</button>
+						<div class="main-selected-summary input-group input-group-sm w-auto" title="Selected mods. Use Ctrl+click to toggle individual mods, Shift+click to select a range, or Alt+click to select only one mod.">
+							<span class="input-group-text bg-secondary text-light border-secondary border-opacity-25">Selected</span>
+							<span class="input-group-text bg-body-tertiary border-secondary border-opacity-25" id="select_quantity">0</span>
+							<button type="button" class="btn btn-outline-info" data-bs-toggle="modal" data-bs-target="#selection_help_modal" title="Explain how mod selection works."><i class="bi bi-question-circle"></i></button>
 						</div>
-						<div class="col col-auto">
-							<div class="dropdown">
-								<button type="button" class="btn btn-sm btn-outline-secondary pe-3 dropdown-toggle text-body" data-bs-toggle="dropdown" aria-expanded="false" data-bs-auto-close="outside">
-									<i18n-text data-key="tag_filter_button"></i18n-text>
-									<span class="position-absolute top-50 start-100 translate-middle badge rounded-pill bg-body-secondary shadow text-body" id="tag_filter_full_count">0</span>
-								</button>
-								<div class="dropdown-menu dropdown-menu-end pb-0" style="min-width: 50vw">
-									<div id="filter_new_style" class="px-0 py-0"></div>
+						<div id="advancedFilterPanel" class="main-advanced-filter-panel d-none">
+							<div class="main-advanced-filter-header">
+								<div>
+									<div class="fw-semibold">Tags</div>
+									<div class="small text-body-secondary">No tag state is selected by default, so all mods show until you require or exclude a tag.</div>
+								</div>
+								<div class="d-flex align-items-center gap-2">
+									<div class="form-check form-switch mb-0" title="Off: mods must have every required tag. On: mods can have any one of the required tags. Excluded tags always stay hidden.">
+										<input class="form-check-input" type="checkbox" role="switch" id="tagRequiredAnyToggle">
+										<label class="form-check-label small" for="tagRequiredAnyToggle" id="tagRequiredModeLabel">Match all required tags</label>
+									</div>
+									<button type="button" class="btn btn-sm btn-outline-info" id="tagFilterHelpToggle" title="Explain how tag filters work."><i class="bi bi-question-circle"></i></button>
+									<button type="button" class="btn btn-sm btn-outline-secondary" id="advancedFilterClose">Close</button>
 								</div>
 							</div>
-						</div>
-						<div class="col col-auto">
-							<div class="btn-group btn-group-sm input-group input-group-sm">
-								<i18n-text class="input-group-text bg-secondary text-light border-secondary border-opacity-25" data-key="select_pick"></i18n-text>
-								<i18n-text type="button" class="btn btn-btn btn-outline-secondary border-opacity-25" id="selectButtonNone" data-key="select_none"></i18n-text>
-								<i18n-text type="button" class="btn btn-btn btn-outline-secondary border-opacity-25" id="selectButtonAll" data-key="select_all"></i18n-text>
-								<i18n-text type="button" class="btn btn-btn btn-outline-secondary border-opacity-25" id="selectButtonInvert" data-key="select_invert"></i18n-text>
-								<i18n-text type="button" class="btn btn-btn btn-outline-warning border-opacity-25" id="selectButtonUpdates" data-key="select_updates"></i18n-text>
-								<input type="checkbox" id="modFilter_selected" class="btn-check filter_tag_buttons">
-								<label class="btn btn-secondary btn-selected-mods" for="modFilter_selected"><i18n-text data-key="select_only"></i18n-text> : <span id="select_quantity">0</span></label>
+							<div id="tagFilterHelpPanel" class="main-tag-filter-help small d-none">
+								<div class="fw-semibold mb-1">How tag filters work</div>
+								<div class="mb-1">No tag button selected means that tag is ignored and all mods can show.</div>
+								<div class="mb-1"><span class="text-warning fw-semibold">Must not have</span> hides mods that have that tag.</div>
+								<div class="mb-1"><span class="text-danger fw-semibold">Must have</span> only shows mods that have that tag.</div>
+								<div><span class="fw-semibold">Match all required tags</span> means a mod needs every required tag. <span class="fw-semibold">Match any required tag</span> means a mod can have any one of the required tags. Excluded tags always apply after that.</div>
 							</div>
+							<div id="filter_new_style" class="px-0 py-0"></div>
 						</div>
 					</div><!-- end: filters -->
 				</div>
-			</div> 
-		</div>
-		
-		<div class="row overflow-hidden h-100 px-2 flex-grow-1" id="display_mod_container">
-			<div class="col-10 overflow-custom2 h-100 py-2">
-				<table id="mod-collections" class="w-100 table accordion border-top mt-0"></table><br>
-			</div>
-			<div id="scroll-bar-fake" class="position-relative d-flex flex-column p-0"></div>
-			<div class="col py-2 ps-2 d-flex flex-column justify-content-between gap-1" id="moveButtons"><!-- buttons -->
-				<i18n-text id="moveButton_move" type="button" class="btn btn-success disabled" data-key="move_to_list"></i18n-text>
-				<i18n-text id="moveButton_copy" type="button" class="btn btn-success disabled" data-key="copy_to_list"></i18n-text>
-				<i18n-text id="moveButton_delete" type="button" class="btn btn-danger disabled" data-key="remove_from_list"></i18n-text>
-				<button id="moveButton_disable" type="button" class="btn btn-outline-warning disabled">Disable selected</button>
-				<i18n-text id="moveButton_zip" type="button" class="btn btn-primary disabled" data-key="make_zip"></i18n-text>
+				<div class="main-mod-list overflow-custom2">
+					<table id="mod-collections" class="w-100 table accordion border-top mt-0"></table><br>
+				</div>
+				<div id="scroll-bar-fake" class="d-none"></div>
+			</main>
 
-				<i18n-text id="moveButton_open" type="button" class="btn btn-secondary disabled" data-key="open_from_list"></i18n-text>
-				<i18n-text id="moveButton_hub" type="button" class="btn btn-secondary disabled" data-key="open_hub"></i18n-text>
-				<i18n-text id="moveButton_site" type="button" class="btn btn-secondary disabled" data-key="context_open_website"></i18n-text>
-				<button id="moveButton_disabled" type="button" class="btn btn-outline-info disabled">Disabled Mods</button>
-				<button id="moveButton_logIssues" type="button" class="btn btn-outline-warning disabled">Log Issues</button>
-				
-				<i18n-text id="moveButton_fav" type="button" class="btn btn-warning" data-key="copy_fav_to"></i18n-text>
-				<i18n-text id="moveButton_ver" type="button" class="btn btn-success" data-key="version_check"></i18n-text>
-				<i18n-text id="moveButton_updateList" type="button" class="btn btn-warning" data-key="update_list"></i18n-text>
-			</div><!-- end: buttons-->
-			
 		</div>
 
 		<footer class="bg-body-tertiary border-top d-flex justify-content-around opacity-75 py-2" id="main-footer">
-			<div class="align-self-center">
-				<a target="_blank" class="text-white-50 btn btn-vsm btn-primary" href="https://crowdin.com/project/fsg-mod-assistant/">
-					<span class="visually-hidden">CrowdIN</span>
-					<svg xmlns="http://www.w3.org/2000/svg" fill="none" style="height:20px" viewBox="0 0 180 37"><path fill="#fff" d="M46.55 19.84c0 2.73.83 4.92 2.5 6.57 1.66 1.64 3.91 2.47 6.75 2.47s4.74-.7 6.16-2.09a6.66 6.66 0 0 0 2.13-4.88v-.16h-4.1v.15c0 .74-.33 1.38-.98 1.92-.64.53-1.73.8-3.25.8-1.7 0-2.95-.42-3.75-1.25a4.65 4.65 0 0 1-1.19-3.35v-.9c0-1.39.4-2.5 1.2-3.34.81-.83 2.06-1.25 3.74-1.25 1.48 0 2.55.26 3.22.77A2.33 2.33 0 0 1 60 17.23v.17h4.1l-.01-.22a6.96 6.96 0 0 0-2.18-4.84c-1.38-1.38-3.42-2.07-6.11-2.07-2.84 0-5.09.82-6.75 2.47-1.67 1.64-2.5 3.83-2.5 6.57v.53Zm20.99 8.54h4.19V19.7c0-1.9.91-2.88 1.67-3.42a4.34 4.34 0 0 1 2.6-.81 6.07 6.07 0 0 1 1.54.16v-5.1a3.9 3.9 0 0 0-.59-.16 4.61 4.61 0 0 0-3.45.72 6.23 6.23 0 0 0-1.7 1.7.09.09 0 0 1-.16-.04l-.36-1.98h-3.74v17.6Zm11.71-8.54c0 2.73.87 4.92 2.6 6.57 1.73 1.64 4 2.47 6.83 2.47s5.09-.83 6.82-2.47c1.74-1.65 2.61-3.84 2.61-6.57v-.53c0-2.74-.87-4.93-2.61-6.57-1.73-1.65-4-2.47-6.82-2.47-2.81 0-5.1.82-6.83 2.47-1.73 1.64-2.6 3.83-2.6 6.57v.53Zm4.27-.72c0-1.52.45-2.64 1.34-3.34.9-.7 2.17-1.05 3.82-1.05s2.91.35 3.8 1.05c.9.7 1.36 1.82 1.36 3.34v.9c0 1.59-.44 2.72-1.34 3.4-.88.66-2.15 1-3.82 1-1.66 0-2.94-.34-3.83-1-.88-.68-1.33-1.81-1.33-3.4v-.9Zm16.5-8.35 5.26 17.6h4.76l3.74-12.78a.14.14 0 0 1 .27 0l4.03 12.79h4.76l5.3-17.6h-5.18l-2.62 9.8-.31 1.32-.22.98c-.01.06-.1.06-.11 0a47.89 47.89 0 0 0-.61-2.3l-2.92-9.8h-4.96s-2.92 10-3.46 11.99c-.03.08-.15.08-.17 0l-3.03-12h-4.53Zm29.48 9.07c0 2.6.72 4.74 2.13 6.4 1.43 1.65 3.41 2.47 5.95 2.47 1.32 0 2.46-.24 3.42-.72.66-.33 1.52-1.1 2-1.53l.44 1.92h4.15V2.78h-4.37v10.11a5.5 5.5 0 0 0-2.2-1.8 7.73 7.73 0 0 0-3.34-.65 7.6 7.6 0 0 0-5.93 2.49c-1.5 1.64-2.25 3.77-2.25 6.38v.53Zm4.28.17-.02-.87c0-1.27.4-2.3 1.17-3.07.78-.8 2-1.19 3.64-1.19a5.2 5.2 0 0 1 2.93.8l.02.02a3.9 3.9 0 0 1 1.7 3.24v1.2a3.9 3.9 0 0 1-1.78 3.31l-.02.02a5.6 5.6 0 0 1-2.99.8c-1.65 0-2.84-.4-3.56-1.19a4.36 4.36 0 0 1-1.1-3.07Zm18.78 8.37h4.17v-17.6h-4.17v17.6Zm-.9-22.42c0 .76.27 1.38.78 1.87.52.48 1.26.72 2.2.72.96 0 1.67-.25 2.19-.74.52-.48.78-1.1.78-1.85a2.4 2.4 0 0 0-.77-1.84c-.51-.49-1.25-.73-2.2-.73-.97 0-1.68.24-2.2.73-.51.5-.77 1.1-.77 1.84Zm10.13 22.42h4.17v-7.15c0-4.04 1.43-6.6 4.55-6.6 3.13 0 3.79 1.81 3.79 4.35v9.4h4.17V17.94c0-3-.61-5-1.84-6a7.15 7.15 0 0 0-4.71-1.52c-1.26 0-2.43.23-3.5.7-.97.42-1.75 1-2.35 1.77a85.6 85.6 0 0 1-.33-2.12h-3.95v17.6ZM25.72 37h-14.2C4.15 37 0 32.8 0 25.56V11.44C0 4.2 4.15 0 11.52 0h14.2c7.53 0 11.52 4.05 11.52 11.44v14.12c0 7.4-4 11.44-11.52 11.44Z"/><path fill="#263238" d="M23.93 25.2c-.7 0-1.32-.2-1.84-.63a2.82 2.82 0 0 1-1.11-2.1c-.01-.44.45-.44.45-.44h1.12c.37 0 .47.53.49.66.14 1.17.79 1.69 1.28 1.92.3.14.23.58-.4.6Zm-6.26-5.97c-.62-.08-1.53-.14-2.11-.3-.96-.23-.93-1.12-.89-1.4a5.9 5.9 0 0 1 .9-2.4 7.45 7.45 0 0 1 2.51-2.37c2.04-1.21 4.9-1.9 8.03-1.9 2.3 0 4.69.32 4.71.32.22.02.37.24.37.48-.01.24-.18.43-.4.44h-1c-3.2 0-5.47.44-7.16 1.4a8.07 8.07 0 0 0-3.61 4.55c-.08.18-.36 1.29-1.35 1.18Zm2.78 8.85a5.46 5.46 0 0 1-4.2-2 5.91 5.91 0 0 1-1.64-3.59c-.07-.91.33-1.23.86-1.18.37.04 1.53.1 2.19.24.5.1.82.38.9.96.44 3.1 2.34 4.32 3.47 4.58.2.05.32.18.31.41 0 .23-.13.54-1.89.58Zm-4.51 2.75c-1.12.05-2.22-.19-2.53-.24a9.03 9.03 0 0 1-3.38-1.28c-2.27-1.48-3.64-4.1-3.8-7.2-.05-.73-.14-2.14 1.56-2.03.7.04 1.82.39 2.6.62a1.88 1.88 0 0 1 1.45 1.82c0 4.37 3.84 7.25 5.52 7.25.4 0 .5.25.44.48-.03.19-.14.5-1.86.58Z"/><path fill="#263238" d="M10.08 18c-.66-.13-1.3-.41-1.94-.57-1.95-.5-1.62-2.53-1.44-3.08 1.78-5.39 7.42-7.19 11.97-7.67 4.29-.45 8.77-.1 12.95 1.1.3.07 1.12.28.94.78-.18.5-.67.15-5.23.04-1.5-.03-3 .07-4.5.3-2.59.41-5.25 1.25-7.38 3.02a9.5 9.5 0 0 0-2.93 4.27c-.11.35-.52 2.15-2.44 1.8ZM21 19.03c.38-1.68 2-4.35 7.03-4.17 1.15.04.63.85.06.83-2.85-.1-4.2 1.79-4.9 3.7-.23.62-.75.71-1.4.6-.46-.08-.95-.14-.78-.96Z"/></svg>
-				</a>
-			</div>
-			<div class="align-self-center">
-				<a target="_blank" class="text-white-50 btn btn-vsm btn-primary" href="https://github.com/FSGModding/FSG_Mod_Assistant/releases">
-					<span class="visually-hidden">GitHub</span>
-					<svg xmlns="http://www.w3.org/2000/svg" style="height: 20px;" viewBox="0 0 406.4 96.1">
-						<path fill="#fff" fill-rule="evenodd" d="M49.4 0A49.2 49.2 0 0 0 34 96c2.3.4 3.2-1.2 3.2-2.5v-9c-13.6 2.9-16.5-6-16.5-6-2.2-5.7-5.4-7.1-5.4-7.1-4.4-3 .3-3 .3-3 5 .3 7.5 5 7.5 5 4.4 7.5 11.5 5.4 14.3 4a11 11 0 0 1 3-6.5c-10.8-1.1-22.2-5.4-22.2-24.3 0-5.4 2-9.8 5-13.2-.5-1.2-2.2-6.3.5-13 0 0 4.1-1.3 13.4 5a47.1 47.1 0 0 1 24.6 0c9.3-6.3 13.4-5 13.4-5 2.7 6.7 1 11.8.5 13a19 19 0 0 1 5 13.2c0 19-11.4 23-22.3 24.3 1.7 1.5 3.3 4.5 3.3 9.1v13.5c0 1.3.8 2.9 3.2 2.4A49.2 49.2 0 0 0 49.5 0Z"/>
-						<path fill="#fff" d="M167.9 43H143c-.7 0-1.2.4-1.2 1v12.2c0 .7.5 1.2 1.2 1.2h9.6v15s-2.1.8-8.1.8c-7.1 0-17-2.6-17-24.4s10.3-24.6 20-24.6c8.3 0 12 1.5 14.3 2.2.7.2 1.3-.5 1.3-1.2l2.8-11.7a1 1 0 0 0-.4-.9c-1-.6-6.7-3.8-21-3.8-16.6 0-33.6 7-33.6 40.9s19.5 39 35.9 39c13.5 0 21.8-5.9 21.8-5.9.3-.2.4-.6.4-.9V44.1c0-.6-.5-1.2-1.2-1.2Zm127.9-30.2c0-.6-.5-1.1-1.1-1.1h-14c-.7 0-1.2.5-1.2 1.1v27h-21.8v-27c0-.6-.5-1.1-1.1-1.1h-14c-.6 0-1.2.5-1.2 1.1V86c0 .7.6 1.2 1.2 1.2h14c.6 0 1.1-.5 1.1-1.2V54.7h21.8v31.2c0 .7.5 1.2 1.1 1.2h14c.7 0 1.2-.5 1.2-1.2V13Zm-101.5 9.6c0-5-4-9-9-9s-9 4-9 9 4 9.1 9 9.1 9-4 9-9Zm-1 48.1V36.8c0-.7-.6-1.2-1.2-1.2h-14c-.6 0-1.1.7-1.1 1.3v48.4c0 1.4.8 1.8 2 1.8h12.5c1.4 0 1.7-.7 1.7-1.9V70.5Zm155.6-34.8H335c-.6 0-1.1.5-1.1 1.2v35.8s-3.5 2.6-8.5 2.6-6.4-2.3-6.4-7.2V37c0-.7-.5-1.2-1.1-1.2h-14.1c-.6 0-1.2.5-1.2 1.2v33.6c0 14.6 8.1 18.1 19.3 18.1 9.1 0 16.5-5 16.5-5l.5 3c.1.3.6.6 1 .6h9c.6 0 1.1-.6 1.1-1.2V36.9c0-.7-.5-1.2-1.1-1.2Zm38-1.6c-8 0-13.3 3.5-13.3 3.5V12.8c0-.6-.5-1.1-1.2-1.1h-14c-.6 0-1.1.5-1.1 1.1V86c0 .7.5 1.2 1.1 1.2h9.7c.5 0 .8-.2 1-.6.3-.4.7-3.4.7-3.4s5.7 5.5 16.5 5.5c12.8 0 20-6.5 20-29S394.8 34 386.9 34Zm-5.5 41.2c-4.9-.2-8.1-2.4-8.1-2.4V49.8s3.2-2 7.2-2.3c5-.5 9.8 1 9.8 13 0 12.5-2.2 15-9 14.8Zm-148-39.7H223V21.7c0-.5-.3-.7-1-.7h-14.2c-.6 0-.9.2-.9.7V36l-7.6 2c-.5.1-.9.5-.9 1v9c0 .7.6 1.2 1.2 1.2h7.3v21.6c0 16 11.3 17.7 18.9 17.7 2.8-.1 5.6-.6 8.3-1.4.4-.2.7-.6.7-1V76c0-.6-.6-1.1-1.2-1.1s-2.1.3-3.7.3c-5.2 0-7-2.4-7-5.5V49.2h10.5c.7 0 1.2-.5 1.2-1.2V36.8c0-.7-.5-1.2-1.2-1.2Z"/>
-					</svg>
-				</a>
-			</div>
-			<div class="align-self-center">
-				<a target="_blank" href="https://www.farmsimgame.com/" class="text-white-50 btn btn-vsm btn-primary" >
-					<span class="visually-hidden">FSG Website</span>
-					<svg style="height: 20px;" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 650 79"><path fill="#292929" d="M650 79H0l39-39.5L0 0h650l-39 39.5L650 79z"/><path fill="#0aa0df" d="m576.5 27.3 4.2 8.5 9.3 1.3-6.7 6.6 1.5 9.3-8.3-4.4-8.3 4.4 1.6-9.3-6.8-6.6 9.3-1.3 4.2-8.5zm-505 0 4.2 8.5 9.3 1.3-6.7 6.6 1.5 9.3-8.3-4.4-8.3 4.4 1.6-9.3-6.8-6.6 9.3-1.3 4.2-8.5z"/><path fill="#fff" d="M112.6 67V12.2h26.5v8.3h-13.7v12h13.2v8.3h-13.2V67h-12.8ZM167 31.8v-7.7c0-1.4-.3-2.5-.8-3.2-.5-.7-1.4-1-2.6-1s-2.2.3-2.7 1-.7 1.8-.7 3.2a7 7 0 0 0 1.8 4.7c1.2 1.3 3.1 3 5.8 5.2 1.9 1.4 3.4 2.7 4.6 3.8 1.3 1 2.4 2.4 3.6 3.8a18.6 18.6 0 0 1 3.7 11.4c0 5.1-1.3 9-4 11.4a18.1 18.1 0 0 1-12.2 3.7c-2.2 0-4.2-.2-6.1-.6-1.9-.4-3.6-1.1-5.1-2-1.5-1-2.7-2.3-3.6-3.9-.9-1.6-1.3-3.5-1.3-5.8V45.7h12.8v9.5c0 1.5.2 2.6.7 3.2.5.6 1.4 1 2.7 1 1 0 2-.4 2.5-1 .6-.6.8-1.7.8-3.2 0-2.5-.6-4.7-2-6.3a40.1 40.1 0 0 0-6.4-5.9 71.3 71.3 0 0 1-4.4-3.5c-1.1-1-2.2-2.3-3.3-3.7a17.2 17.2 0 0 1-3.4-11c0-4.7 1.4-8.2 4.3-10.4 2.9-2.2 7-3.3 12.1-3.3 2.3 0 4.3.2 6.2.7 2 .4 3.6 1 5 2a10 10 0 0 1 3.5 3.8 12 12 0 0 1 1.2 5.6v8.6H167Zm46.5 32.4a10.2 10.2 0 0 1-5.3 3.1c-1.6.5-3.5.8-5.8.8-4.5 0-7.8-1.2-10-3.5-2-2.4-3.1-6.5-3.1-12.5V27c0-3 .4-5.6 1.3-7.6a12.4 12.4 0 0 1 8.6-7.6c2-.5 4-.8 6.3-.8 5.3 0 9.3 1.2 12 3.5 2.8 2.4 4.2 6.2 4.2 11.4v5.8h-12.8v-7.6c0-1.3-.3-2.3-.8-3.1-.5-.8-1.4-1.2-2.6-1.2s-2.1.4-2.7 1.2c-.5.8-.7 1.8-.7 3v31a6 6 0 0 0 .7 3.1c.5.8 1.4 1.2 2.7 1.2s2-.4 2.6-1.2c.5-.8.7-1.8.7-3.1v-7.3H204v-8.3h17.6V67h-7.4l-.7-2.8Zm51.9 2.8H255V12.2h19l5.4 39h.1l5.4-39h18.4V67h-11.5V20.2h-.2L284.1 67H273l-7.4-46.8h-.1V67ZM345 52c0 3-.4 5.6-1.2 7.7a12.4 12.4 0 0 1-8.6 7.6 24.4 24.4 0 0 1-12.6 0 12.2 12.2 0 0 1-8.6-7.6c-.8-2-1.3-4.6-1.3-7.6V27c0-3 .4-5.6 1.3-7.6s2-3.8 3.5-5c1.5-1.2 3.2-2.1 5.1-2.6a24.3 24.3 0 0 1 12.6 0 12.2 12.2 0 0 1 8.6 7.6c.8 2 1.3 4.6 1.3 7.6v25Zm-19.5 3c0 1.3.3 2.3.8 3.1.5.8 1.4 1.2 2.6 1.2s2-.4 2.6-1.2c.5-.8.8-1.8.8-3.1V24.2c0-1.3-.3-2.3-.8-3.1-.5-.8-1.4-1.2-2.6-1.2s-2.1.4-2.6 1.2c-.5.8-.8 1.8-.8 3V55Zm29.1-42.8h13.2c3.8 0 7 .2 9.3.6 2.3.5 4.2 1.3 5.7 2.6 1.4 1.3 2.5 3.2 3.2 5.6.6 2.5 1 5.8 1 9.9v19.6c0 2.7-.3 5.1-.8 7.1s-1.5 3.7-2.9 5-3.3 2.5-5.8 3.3a37 37 0 0 1-9.7 1.1h-13.2V12.2Zm12.8 47c3 0 4.8-.6 5.6-1.7.8-1.1 1.2-3.1 1.2-6V29c0-2.1 0-3.7-.2-4.8a5 5 0 0 0-.8-2.5c-.4-.6-1-1-2-1.3-.8-.2-2.1-.4-3.8-.4v39.1Zm29.1-47h13.2c3.8 0 6.9.2 9.2.6 2.4.5 4.3 1.3 5.7 2.6 1.5 1.3 2.6 3.2 3.2 5.6.7 2.5 1 5.8 1 9.9v19.6a30 30 0 0 1-.7 7.1 10 10 0 0 1-2.9 5 13.6 13.6 0 0 1-5.8 3.3c-2.6.7-5.8 1.1-9.7 1.1h-13.2V12.2Zm12.8 47c3 0 4.8-.6 5.6-1.7.8-1.1 1.1-3.1 1.1-6V29l-.1-4.8a5 5 0 0 0-.8-2.5c-.5-.6-1.1-1-2-1.3-.8-.2-2.1-.4-3.8-.4v39.1Zm28.8 7.8V12.2H451V67h-12.8Zm21.7-54.8h17.7l8.2 39.9h.1V12h10v55h-16.4L470 21.2h-.2V67h-10V12.2Zm69.2 52a9.2 9.2 0 0 1-5.1 3.1 20 20 0 0 1-5.9.8c-4.5 0-7.8-1.2-9.9-3.5C506 62.2 505 58 505 52V27c0-3 .4-5.6 1.3-7.6a12.4 12.4 0 0 1 8.6-7.6c2-.5 4-.8 6.3-.8 5.3 0 9.3 1.2 12 3.5 2.8 2.4 4.2 6.2 4.2 11.4v5.8h-12.8v-7.6c0-1.3-.3-2.3-.8-3.1-.5-.8-1.4-1.2-2.6-1.2s-2.1.4-2.6 1.2c-.6.8-.8 1.8-.8 3v31a6 6 0 0 0 .7 3.1c.5.8 1.4 1.2 2.7 1.2s2-.4 2.6-1.2c.5-.8.8-1.8.8-3.1v-7.3h-4.9v-8.3h17.6V67h-7.4l-.7-2.8Z"/></svg>
-				</a>
-			</div>
-			<div class="align-self-center">
-				<a target="_blank" class="text-white-50 btn btn-vsm btn-primary" href="https://discord.gg/NxrDJYNC7Q">
-					<span class="visually-hidden">Discord</span>
-					<svg style="height: 20px" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 508.67 96.36"><g fill="#fff"><path d="M170.85 20.2h27.3q9.87 0 16.7 3.08a22.5 22.5 0 0 1 10.21 8.58 23.34 23.34 0 0 1 3.4 12.56A23.24 23.24 0 0 1 224.93 57a23.94 23.94 0 0 1-10.79 8.92q-7.24 3.3-17.95 3.29h-25.34Zm25.06 36.54q6.65 0 10.22-3.32a11.8 11.8 0 0 0 3.57-9.07 11.5 11.5 0 0 0-3.18-8.5q-3.2-3.18-9.63-3.19h-8.54v24.08Zm73.43 12.39a37 37 0 0 1-10.22-4.27V53.24a27.77 27.77 0 0 0 9.2 4.38 39.31 39.31 0 0 0 11.17 1.71 8.71 8.71 0 0 0 3.82-.66c.86-.44 1.29-1 1.29-1.58a2.37 2.37 0 0 0-.7-1.75 6.15 6.15 0 0 0-2.73-1.19l-8.4-1.89q-7.22-1.68-10.25-4.65a10.39 10.39 0 0 1-3-7.81 10.37 10.37 0 0 1 2.66-7.07 17.13 17.13 0 0 1 7.56-4.65 36 36 0 0 1 11.48-1.65A43.27 43.27 0 0 1 292 27.69a30.25 30.25 0 0 1 8.12 3.22v11a30 30 0 0 0-7.6-3.11 34 34 0 0 0-8.85-1.16q-6.58 0-6.58 2.24a1.69 1.69 0 0 0 1 1.58 16.14 16.14 0 0 0 3.74 1.08l7 1.26Q295.65 45 299 48t3.36 8.78a11.61 11.61 0 0 1-5.57 10.12q-5.53 3.71-15.79 3.7a46.41 46.41 0 0 1-11.66-1.47Zm49.56-1.47a21 21 0 0 1-9.07-8 21.59 21.59 0 0 1-3-11.34 20.62 20.62 0 0 1 3.15-11.27 21.16 21.16 0 0 1 9.24-7.8 34.25 34.25 0 0 1 14.56-2.84q10.5 0 17.43 4.41v12.83a21.84 21.84 0 0 0-5.7-2.73 22.65 22.65 0 0 0-7-1.05q-6.51 0-10.19 2.38a7.15 7.15 0 0 0-.1 12.43q3.57 2.41 10.36 2.41a23.91 23.91 0 0 0 6.9-1 25.71 25.71 0 0 0 5.84-2.49V66a34 34 0 0 1-17.85 4.62 32.93 32.93 0 0 1-14.57-2.96Zm49.74 0a21.77 21.77 0 0 1-9.25-8 21.14 21.14 0 0 1-3.18-11.41A20.27 20.27 0 0 1 359.39 37a21.42 21.42 0 0 1 9.21-7.74 38.17 38.17 0 0 1 28.7 0 21.25 21.25 0 0 1 9.17 7.7 20.41 20.41 0 0 1 3.15 11.27 21.29 21.29 0 0 1-3.15 11.41 21.51 21.51 0 0 1-9.2 8 36.32 36.32 0 0 1-28.63 0Zm21.27-12.42a9.12 9.12 0 0 0 2.56-6.76 8.87 8.87 0 0 0-2.56-6.68 9.53 9.53 0 0 0-7-2.49 9.67 9.67 0 0 0-7 2.49 8.9 8.9 0 0 0-2.55 6.68 9.15 9.15 0 0 0 2.55 6.76 9.53 9.53 0 0 0 7 2.55 9.4 9.4 0 0 0 7-2.55ZM451.69 29v15.14a12.47 12.47 0 0 0-6.93-1.75c-3.73 0-6.61 1.14-8.61 3.4s-3 5.77-3 10.53V69.2H416V28.25h16.8v13q1.4-7.14 4.52-10.53a10.38 10.38 0 0 1 8-3.4 11.71 11.71 0 0 1 6.37 1.68Zm56.98-10.2v50.4h-17.15V60a16.23 16.23 0 0 1-6.62 7.88A20.81 20.81 0 0 1 474 70.6a18.11 18.11 0 0 1-10.15-2.83 18.6 18.6 0 0 1-6.74-7.77 25.75 25.75 0 0 1-2.34-11.17 24.87 24.87 0 0 1 2.48-11.55 19.43 19.43 0 0 1 7.21-8 19.85 19.85 0 0 1 10.61-2.87q12.24 0 16.45 10.64V18.8ZM489 55a8.83 8.83 0 0 0 2.63-6.62A8.42 8.42 0 0 0 489 42a11 11 0 0 0-13.89 0 8.55 8.55 0 0 0-2.59 6.47 8.67 8.67 0 0 0 2.62 6.53 9.42 9.42 0 0 0 6.86 2.51 9.56 9.56 0 0 0 7-2.51ZM107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.73 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0 37.7 37.7 0 0 0 2.66 2 68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.89 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.15ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z"/><ellipse cx="242.92" cy="24.93" rx="8.55" ry="7.68"/><path d="M234.36 37.9a22.08 22.08 0 0 0 17.11 0v31.52h-17.11Z"/></g></svg>
-				</a>
-			</div>
 			<div class="align-self-center">
 				<a class="fw-bold text-white btn btn-vsm btn-primary position-relative" style="padding-top: 3px; padding-bottom: 3px;" id="bottomBar-debug">
 					<i18n-text data-key="open_debug_log">Debug Log</i18n-text>
@@ -451,6 +730,28 @@
 			</div>
 		</footer>
 
+	</div>
+
+	<!-- MARK: find all canvas -->
+	<div class="offcanvas offcanvas-end main-find-canvas" tabindex="-1" id="mainFindAllCanvas" aria-labelledby="mainFindAllCanvasLabel" style="-webkit-app-region: no-drag;">
+		<div class="offcanvas-header main-find-header" style="-webkit-app-region: drag;">
+			<div>
+			<div class="h5 offcanvas-title mb-0" id="mainFindAllCanvasLabel"><i class="bi bi-search"></i> Search all collections</div>
+				<div class="small text-body-secondary">Each result lists the collections where the mod appears. Choose a collection to jump to that copy.</div>
+			</div>
+			<button type="button" class="btn btn-secondary" data-bs-dismiss="offcanvas" data-bs-target="#mainFindAllCanvas" style="-webkit-app-region: no-drag;" aria-label="Close"><i class="bi-x-lg"></i></button>
+		</div>
+		<div class="offcanvas-body d-flex flex-column gap-2">
+			<div class="input-group input-group-sm">
+				<span class="input-group-text"><i18n-text data-key="filter_only"></i18n-text></span>
+				<input type="text" id="mainFindAllInput" class="form-control" placeholder="Type at least 3 characters to narrow results">
+				<button type="button" class="btn btn-outline-secondary" id="mainFindAllClear" title="Clear search"><i class="bi bi-eraser"></i></button>
+			</div>
+			<div class="small text-body-secondary" id="mainFindAllSummary">Open Find all to load every collection.</div>
+			<div class="main-find-results">
+				<table class="table table-sm table-hover table-striped main-find-table" id="mainFindAllTable"></table>
+			</div>
+		</div>
 	</div>
 
 	<!-- MARK: game launch modal -->
@@ -478,6 +779,45 @@
 							<i18n-text type="button" class="w-100 btn btn-success" id="mismatchLaunchFix" data-key="active_no_match_fix"></i18n-text>
 						</div>
 					</div>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- MARK: selection help modal -->
+	<div class="modal" id="selection_help_modal" tabindex="-1">
+		<div class="modal-dialog modal-dialog-centered">
+			<div class="modal-content">
+				<div class="modal-header">
+					<div class="h5 modal-title">Mod selection help</div>
+					<button type="button" class="btn-close" data-bs-dismiss="modal" data-bs-target="#selection_help_modal" aria-label="Close"></button>
+				</div>
+				<div class="modal-body">
+					<div class="list-group list-group-flush">
+						<div class="list-group-item bg-transparent px-0">
+							<div class="fw-semibold">Plain left-click</div>
+							<div class="small text-body-secondary">Does not change selection. Use it to interact with the row without accidentally selecting mods.</div>
+						</div>
+						<div class="list-group-item bg-transparent px-0">
+							<div class="fw-semibold">Ctrl + left-click</div>
+							<div class="small text-body-secondary">Toggles one mod on or off without changing the rest of the selected mods.</div>
+						</div>
+						<div class="list-group-item bg-transparent px-0">
+							<div class="fw-semibold">Shift + left-click</div>
+							<div class="small text-body-secondary">Selects every mod between the last selected mod and the mod you clicked.</div>
+						</div>
+						<div class="list-group-item bg-transparent px-0">
+							<div class="fw-semibold">Alt + left-click</div>
+							<div class="small text-body-secondary">Clears the current selection and selects only the mod you clicked.</div>
+						</div>
+						<div class="list-group-item bg-transparent px-0">
+							<div class="fw-semibold">Double-click</div>
+							<div class="small text-body-secondary">Opens the mod details window. It does not select the mod.</div>
+						</div>
+					</div>
+				</div>
+				<div class="modal-footer">
+					<button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal" data-bs-target="#selection_help_modal">Close</button>
 				</div>
 			</div>
 		</div>
@@ -603,7 +943,7 @@
 	<div class="offcanvas offcanvas-start" tabindex="-1" id="offcanvas-version" style="-webkit-app-region: no-drag; transition: 0.5s" aria-labelledby="offcanvasLabel">
 		<div class="offcanvas-header">
 			<i18n-text class="h5 offcanvas-title" id="offcanvasLabel" data-key="notes_title_version"></i18n-text>
-			<button type="button" class="btn btn-secondary" data-bs-dismiss="offcanvas" data-bs-target="#offcanvas-version" style="z-index: 1;" aria-label="Close"><i class="bi-x-lg"></i></button>
+			<button type="button" class="btn btn-secondary" id="offcanvasVersionClose" data-bs-dismiss="offcanvas" data-bs-target="#offcanvas-version" style="-webkit-app-region: no-drag; pointer-events: auto; z-index: 1;" aria-label="Close"><i class="bi-x-lg"></i></button>
 		</div>
 		<div class="offcanvas-body">
 			<i18n-text data-key="offcanvas_blurb"></i18n-text>
@@ -765,6 +1105,16 @@
 				<div>
 					<div class="position-relative text-center d-flex flex-column align-items-center justify-content-center">
 						<i18n-text class="z-2 fs-2 text-center" date-key="loading_files_title"></i18n-text>
+						<div class="z-2 text-center mt-2 px-4">
+							<div id="fileOpStatusTitle" class="fs-3">Working...</div>
+							<div id="fileOpStatusDetail" class="text-body-secondary fs-5 mt-1"></div>
+							<div id="fileOpStatusProgressWrap" class="progress progress-readable mt-3 mx-auto d-none" style="max-width: 42rem;">
+								<div id="fileOpStatusProgressInner" class="progress-bar progress-bar-striped progress-bar-animated bg-success" role="progressbar" style="width: 0%;" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"></div>
+								<div id="fileOpStatusProgressLabel" class="progress-readable-label">0 / 0</div>
+							</div>
+							<div id="fileOpStatusCurrent" class="small text-body-secondary mt-2"></div>
+							<div id="fileOpStatusList" class="small text-start mt-3 mx-auto" style="max-width: 42rem;"></div>
+						</div>
 						<div id="badFileFeedback" class="d-none">
 							<i18n-text class="text-center w-100 fs-5" data-key="file_operation_failure"></i18n-text>
 							<div id="badFileList" class="text-start"></div>
@@ -828,6 +1178,20 @@
 			</div></div>
 		</div>
 	</div>
+	<div id="fileOpMini" class="file-op-mini rounded bg-body-tertiary p-3 d-none" title="Click to reopen file operation progress">
+		<div class="d-flex align-items-center justify-content-between gap-3">
+			<div class="text-truncate">
+				<div id="fileOpMiniTitle" class="fw-semibold text-truncate">File operation running</div>
+				<div id="fileOpMiniDetail" class="small text-body-secondary text-truncate">Working...</div>
+			</div>
+			<i class="bi bi-arrows-angle-expand text-info"></i>
+		</div>
+		<div class="progress progress-readable mt-2" style="height: 1.15rem;">
+			<div id="fileOpMiniProgressInner" class="progress-bar progress-bar-striped progress-bar-animated bg-success" role="progressbar" style="width: 0%;" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"></div>
+			<div id="fileOpMiniProgressLabel" class="progress-readable-label small">0 / 0</div>
+		</div>
+		<div id="fileOpMiniCurrent" class="small text-body-secondary mt-1 text-truncate"></div>
+	</div>
 
 	<!-- MARK : loader -->
 	<div id="loadOverlay" class="d-none position-absolute start-0 top-0 w-100 h-100 bg-black bg-opacity-50" tabindex="-1">
@@ -855,6 +1219,97 @@
 					</div>
 				</div>
 				<div class="spinner-border position-absolute opacity-25" style="width: 200px; height: 200px; left:346px; top:56px;" role="status"></div>
+			</div>
+		</div>
+	</div>
+
+
+	<!-- MARK: app confirmation modal -->
+	<div class="modal" id="app_notice_modal" tabindex="-1" aria-labelledby="appNoticeTitle">
+		<div class="modal-dialog modal-dialog-centered modal-lg">
+			<div class="modal-content">
+				<div class="modal-header">
+					<div class="h4 modal-title" id="appNoticeTitle">Vault scan complete</div>
+					<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+				</div>
+				<div class="modal-body fs-5" id="appNoticeMessage" style="white-space: pre-wrap;"></div>
+				<div class="modal-footer">
+					<button type="button" class="btn btn-outline-primary btn-lg me-auto d-none" id="appNoticeReportButton">View report</button>
+					<button type="button" class="btn btn-primary btn-lg" data-bs-dismiss="modal">OK</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- MARK: vault scan report modal -->
+	<div class="modal" id="vaultScanReportModal" tabindex="-1" aria-labelledby="vaultScanReportTitle">
+		<div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable">
+			<div class="modal-content">
+				<div class="modal-header">
+					<div>
+						<div class="h4 modal-title" id="vaultScanReportTitle">Vault scan report</div>
+						<div class="text-body-secondary" id="vaultScanReportSummary"></div>
+					</div>
+					<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+				</div>
+				<div class="modal-body">
+					<div class="row g-2 mb-3">
+						<div class="col-md-8"><label class="visually-hidden" for="vaultScanReportSearch">Search report</label><input class="form-control form-control-lg" id="vaultScanReportSearch" type="search" placeholder="Search file, collection, or details"></div>
+						<div class="col-md-4"><label class="visually-hidden" for="vaultScanReportOutcome">Filter by outcome</label><select class="form-select form-select-lg" id="vaultScanReportOutcome"><option value="">All outcomes</option><option value="Scanned into Vault">Scanned into Vault</option><option value="Skipped">Skipped</option><option value="Error">Errors</option></select></div>
+					</div>
+					<div class="small text-body-secondary mb-2" id="vaultScanReportCount" aria-live="polite"></div>
+					<ul class="list-group list-unstyled" id="vaultScanReportRows"></ul>
+					<button type="button" class="btn btn-outline-primary btn-lg w-100 mt-3 d-none" id="vaultScanReportMore">Show 100 more results</button>
+					<div class="alert alert-secondary d-none mt-3" id="vaultScanReportEmpty">No scan entries match these filters.</div>
+				</div>
+				<div class="modal-footer"><button type="button" class="btn btn-primary btn-lg" data-bs-dismiss="modal">Close report</button></div>
+			</div>
+		</div>
+	</div>
+
+	<!-- MARK: app confirmation modal -->
+	<div class="modal" id="app_confirm_modal" tabindex="-1" aria-labelledby="appConfirmTitle">
+		<div class="modal-dialog modal-dialog-centered modal-lg">
+			<div class="modal-content">
+				<div class="modal-header">
+					<div>
+						<div class="h4 modal-title" id="appConfirmTitle">Confirm action</div>
+						<div class="small text-body-secondary" id="appConfirmSubtitle">FSG Mod Assistant</div>
+					</div>
+					<button type="button" class="btn-close" data-bs-dismiss="modal" data-bs-target="#app_confirm_modal" aria-label="Cancel" id="appConfirmClose"></button>
+				</div>
+				<div class="modal-body fs-5">
+					<div class="app-confirm-message" id="appConfirmMessage"></div>
+				</div>
+				<div class="modal-footer">
+					<button type="button" class="btn btn-outline-secondary btn-lg" data-bs-dismiss="modal" data-bs-target="#app_confirm_modal" id="appConfirmCancel">Cancel</button>
+					<button type="button" class="btn btn-primary btn-lg" id="appConfirmOk">OK</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+
+	<!-- MARK: app close guard modal -->
+	<div class="modal" id="app_close_guard_modal" tabindex="-1" aria-labelledby="appCloseGuardTitle">
+		<div class="modal-dialog modal-dialog-centered modal-lg">
+			<div class="modal-content">
+				<div class="modal-header">
+					<div>
+						<div class="h4 modal-title" id="appCloseGuardTitle">Background task in progress</div>
+						<div class="small text-body-secondary">The manager is still working in the background.</div>
+					</div>
+					<button type="button" class="btn-close" data-bs-dismiss="modal" data-bs-target="#app_close_guard_modal" aria-label="Close"></button>
+				</div>
+				<div class="modal-body fs-5">
+					<p>Closing now may interrupt a Vault move, file copy, update scan, or export.</p>
+					<p class="mb-2">Currently running:</p>
+					<ul class="mb-0" id="appCloseGuardBlockers"></ul>
+				</div>
+				<div class="modal-footer">
+					<button type="button" class="btn btn-success btn-lg" data-bs-dismiss="modal" data-bs-target="#app_close_guard_modal" id="appCloseGuardKeepOpen">Keep app open</button>
+					<button type="button" class="btn btn-outline-danger btn-lg" id="appCloseGuardCloseAnyway">Close anyway</button>
+				</div>
 			</div>
 		</div>
 	</div>
@@ -905,6 +1360,25 @@
 	</div>
 </template>
 
+<template id="main_find_version_entry">
+	<dt class="col-9 mb-1 overflow-hidden main-find-collection"><template-var>name</template-var></dt><dd class="col-3 mb-1 ps-1"><template-var>version</template-var></dd>
+</template>
+
+<template id="main_find_mod_entry">
+	<tr class="mod-entry-row">
+		<td class="p-2" style="width: 4.5rem;">
+			<template-var>icon</template-var>
+		</td>
+		<td>
+			<div class="fw-semibold"><template-var>name</template-var></div>
+			<div class="small text-body-secondary"><template-var>title</template-var> - <em><template-var>author</template-var></em></div>
+		</td>
+		<td class="text-end pe-3">
+			<dl class="small row g-0 versionList mb-0"></dl>
+		</td>
+	</tr>
+</template>
+
 <template id="item_mod">
 	<td style="width: 4.6rem; height: 4.6rem; white-space: nowrap">
 		<template-var class="m-0 p-0">iconImage</template-var>
@@ -913,17 +1387,22 @@
 	<td>
 		<div class="d-flex flex-row">
 			<div>
-				<span class="mod-short-name"><template-var>shortname</template-var></span><br>
+				<span class="mod-short-name"><template-var>brand_title</template-var></span><br>
 				<!-- <small class="ps-2"><template-var>title</template-var> - <em><template-var>author</template-var></em></small><br> -->
 				<!-- <small class="text-body-tertiary ps-2"><template-var>brands</template-var> - <em><template-var>categories</template-var></em></small> -->
-				<small class="ps-2"><template-var>brand_title</template-var></small><br>
 				<small class="text-body-tertiary ps-2"><template-var>author_cat</template-var></small>
 			</div>
 			<div class="issue_badges fs-5 flex-grow-1 text-end"></div>
 		</div>
 	</td>
 	<td class="text-end" style="width: 100px; line-height: 1.25;">
-		<template-var class="px-0">version</template-var><br><em class="ex-small px-0"><template-var>fileDate</template-var><br><template-var>fileTime</template-var></em><br><em class="small px-0"><template-var>fileSize</template-var></em>
+		<template-var class="px-0">version</template-var><br><em class="small px-0"><template-var>fileSize</template-var></em>
+	</td>
+	<td class="main-mod-row-actions text-end">
+		<div class="d-inline-flex gap-2" role="group" aria-label="Mod actions">
+			<button type="button" class="btn btn-sm mod-detail-row">Details</button>
+			<button type="button" class="btn btn-sm mod-disable-row"><template-var>disableLabel</template-var></button>
+		</div>
 	</td>
 </template>
 

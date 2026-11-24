@@ -1,20 +1,19 @@
-# Version x.y.z
+# FSG Mod Assistant release notes
 
-New Documentation! (Last full update: 2.7.0) [Check it out!](https://fsgmodding.github.io/FSG_Mod_Assistant/)
+### Highlights
 
-## What's New?
+<!-- Summarize the most useful changes for players. -->
 
-- __NOTICE__  :  Mod Cache Rebuild Suggested
-- __CHANGED__ :  Mod Parser Now Multi-Threaded
-- __CHANGED__ :  Mod Detail Looker Now Multi-Threaded
-- __CHANGED__ :  Mod Tag Calculation Improved
-- __ADDED__   :  CTRL+SpaceBar Game Launch Keyboard Shortcut
-- __FIXED__   :  Game Log Viewer Large File Support
+### Changes
 
-## Have Problems?
+<!-- Add fixes and improvements, grouped by topic where helpful. -->
 
-Please report them in #XXX or open a new issue
+### Install or update
 
-## BugFix Commit Log:
+Download the Windows x64 installer below. Installing over an existing copy keeps the current installation and its settings. The app can also install updates from this repository's GitHub releases.
 
-[v2.9.0 -> v3.0.0](https://github.com/FSGModding/FSG_Mod_Assistant/compare/v2.9.0...v3.0.0)
+### Known issues
+
+<!-- List known issues, or write "None currently known." -->
+
+For help, [open an issue](https://github.com/Blacknight78/FSG_Mod_Assistant/issues).

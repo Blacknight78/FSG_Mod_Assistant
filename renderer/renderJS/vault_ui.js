@@ -14,67 +14,181 @@ let vaultGameVersions = []
 let vaultGameVersionUserSelected = false
 let vaultNotes = {}
 let vaultTags = {}
+const vaultTagSelections = new Set()
+const vaultExpandedTagNodes = new Set()
+let vaultTagTreeQuery = ''
+let vaultTagMatchMode = 'all'
+let vaultTagNodeIndex = new Map()
+let vaultTagTreeRoots = []
 let vaultRetentionPolicy = { maximum : 10, versionCount : 3 }
 let vaultSourceFilter = ''
 let vaultHealthFilter = ''
+let vaultAddedFilter = ''
 let vaultSelectedHashes = new Set()
+let vaultSelectionAnchorHash = ''
 let vaultGroupRows = new Map()
 const VAULT_RENDER_BATCH_SIZE = 250
+const VAULT_APPEND_CHUNK_SIZE = 50
+const VAULT_SCROLL_FRAME_WARN_MS = 80
 let vaultFilteredGroups = []
 let vaultVisibleGroupLimit = VAULT_RENDER_BATCH_SIZE
 let vaultRenderSequence = 0
 let vaultFilterRenderTimer = null
+let vaultScrollFramePending = false
+let vaultLastScrollFrameLog = 0
+let vaultUserActivityLastSent = 0
 let vaultBusyDepth = 0
 let vaultInteractionLockDepth = 0
 let vaultLockedControls = []
+let vaultTaskLockDepth = 0
+let vaultTaskETA = { averageMS : null, lastAt : 0, lastCurrent : 0 }
+let vaultRefreshCancelRequested = false
 let vaultPreviewItems = []
 let vaultPreviewIndex = 0
+let vaultPreviewGallerySequence = 0
+let vaultPreviewGalleries = new Map()
+let vaultPreviewObserver = null
+const VAULT_FILE_ROW_CHUNK_SIZE = 8
 
-function showVaultBusyProgress(label = '', value = null) {
-	const wrapper = MA.byId('vaultBusyProgress')
-	const bar = MA.byId('vaultBusyProgressBar')
-	const readableLabel = MA.byId('vaultBusyProgressLabel')
-	if ( wrapper === null || bar === null ) { return }
-	const progress = wrapper.querySelector('.progress')
-	wrapper.classList.remove('d-none')
-	wrapper.setAttribute('aria-hidden', 'false')
+function setVaultWindowTaskBusy(busy) {
+	if ( typeof window.vault_IPC?.setBusy === 'function' ) { window.vault_IPC.setBusy(busy === true) }
+}
+
+function vaultTaskTitleForLabel(label = '') {
+	const normalizedLabel = label.toLocaleLowerCase()
+	if ( normalizedLabel.includes('moving vault') || normalizedLabel.includes('vault move') ) { return 'Moving Mod Vault' }
+	if ( normalizedLabel.includes('copy') ) { return 'Copying from Mod Vault' }
+	if ( normalizedLabel.includes('scan') || normalizedLabel.includes('import') ) { return 'Scanning Mod Vault' }
+	if ( normalizedLabel.includes('delete') || normalizedLabel.includes('wip') ) { return 'Updating Mod Vault' }
+	if ( normalizedLabel.includes('refresh') || normalizedLabel.includes('modhub') ) { return 'Refreshing Mod Vault' }
+	return 'Working in Mod Vault'
+}
+
+function showVaultTaskLock(label = 'Working...', value = null, options = {}) {
+	const lock = MA.byId('vaultTaskLock')
+	const titleNode = MA.byId('vaultTaskLockTitle')
+	const subtitleNode = MA.byId('vaultTaskLockSubtitle')
+	const labelNode = MA.byId('vaultTaskLockLabel')
+	const bar = MA.byId('vaultTaskLockBar')
+	const etaNode = MA.byId('vaultTaskLockETA')
+	const cancelButton = MA.byId('vaultTaskLockCancel')
+	const progress = lock?.querySelector('.progress')
+	if ( lock === null || titleNode === null || subtitleNode === null || labelNode === null || bar === null ) { return }
+	lock.classList.add('show')
+	lock.setAttribute('aria-hidden', 'false')
+	document.body.classList.add('vault-task-locked')
+	titleNode.textContent = options.title ?? vaultTaskTitleForLabel(label)
+	subtitleNode.textContent = options.subtitle ?? 'Please keep the app open until this finishes.'
+	labelNode.textContent = label
+	if ( etaNode !== null ) { etaNode.textContent = options.eta ?? '' }
+	if ( cancelButton !== null ) {
+		cancelButton.classList.toggle('d-none', options.cancellable !== true)
+		cancelButton.disabled = options.cancelRequested === true
+		cancelButton.textContent = options.cancelRequested === true ? 'Cancelling...' : 'Cancel refresh'
+	}
 	if ( value === null ) {
 		progress?.removeAttribute('aria-valuenow')
 		bar.style.width = '100%'
 		bar.classList.add('progress-bar-animated')
-	} else {
-		const safeValue = Math.max(0, Math.min(100, value))
-		progress?.setAttribute('aria-valuenow', safeValue.toString())
-		bar.style.width = `${safeValue}%`
-		bar.classList.toggle('progress-bar-animated', safeValue < 100)
+		bar.textContent = ''
+		return
 	}
+	const safeValue = Math.max(0, Math.min(100, value))
+	progress?.setAttribute('aria-valuenow', safeValue.toString())
+	bar.style.width = `${safeValue}%`
+	bar.classList.toggle('progress-bar-animated', safeValue < 100)
 	bar.textContent = ''
-	if ( readableLabel !== null ) { readableLabel.textContent = label }
 }
 
-function beginVaultBusy(label = '', value = null) {
+function beginVaultTaskLock(label = 'Working...', value = null, options = {}) {
+	vaultTaskLockDepth++
+	if ( vaultTaskLockDepth === 1 ) { setVaultWindowTaskBusy(true) }
+	showVaultTaskLock(label, value, options)
+}
+
+function setVaultTaskLock(label = 'Working...', value = null, options = {}) {
+	if ( vaultTaskLockDepth > 0 ) { showVaultTaskLock(label, value, options) }
+}
+
+function endVaultTaskLock() {
+	vaultTaskLockDepth = Math.max(0, vaultTaskLockDepth - 1)
+	if ( vaultTaskLockDepth !== 0 ) { return }
+	const lock = MA.byId('vaultTaskLock')
+	if ( lock !== null ) {
+		lock.classList.remove('show')
+		lock.setAttribute('aria-hidden', 'true')
+	}
+	document.body.classList.remove('vault-task-locked')
+	setVaultWindowTaskBusy(false)
+	vaultRefreshCancelRequested = false
+	vaultTaskETA = { averageMS : null, lastAt : 0, lastCurrent : 0 }
+}
+
+function beginVaultBusy(label = '', value = null, options = {}) {
+	if ( options.cancellable === true ) {
+		const now = performance.now()
+		vaultRefreshCancelRequested = false
+		vaultTaskETA = { averageMS : null, lastAt : now, lastCurrent : 0 }
+	}
 	vaultBusyDepth++
-	showVaultBusyProgress(label, value)
+	beginVaultTaskLock(label, value, options)
 }
 
-function setVaultBusy(label = '', value = null) {
-	if ( vaultBusyDepth > 0 ) { showVaultBusyProgress(label, value) }
+function setVaultBusy(label = '', value = null, options = {}) {
+	if ( vaultBusyDepth > 0 ) { setVaultTaskLock(label, value, options) }
 }
 
 function endVaultBusy() {
 	vaultBusyDepth = Math.max(0, vaultBusyDepth - 1)
-	if ( vaultBusyDepth !== 0 ) { return }
-	const wrapper = MA.byId('vaultBusyProgress')
-	if ( wrapper === null ) { return }
-	wrapper.classList.add('d-none')
-	wrapper.setAttribute('aria-hidden', 'true')
+	endVaultTaskLock()
 }
 
 function handleVaultProgress(progress = {}) {
 	if ( vaultBusyDepth === 0 ) { return }
 	const label = typeof progress.label === 'string' && progress.label !== '' ? progress.label : 'Working...'
 	const value = typeof progress.value === 'number' ? progress.value : null
-	setVaultBusy(label, value)
+	let taskOptions = {}
+	if ( progress.operation === 'refreshModHub' ) {
+		const now = performance.now()
+		const current = Number.isFinite(progress.current) ? progress.current : vaultTaskETA.lastCurrent
+		const elapsed = now - vaultTaskETA.lastAt
+		const completedSinceUpdate = current - vaultTaskETA.lastCurrent
+		if ( completedSinceUpdate > 0 && elapsed > 0 ) {
+			const sampleAverage = elapsed / completedSinceUpdate
+			vaultTaskETA.averageMS = vaultTaskETA.averageMS === null ? sampleAverage : (vaultTaskETA.averageMS * 0.7) + (sampleAverage * 0.3)
+			vaultTaskETA.lastAt = now
+			vaultTaskETA.lastCurrent = current
+		}
+		const remaining = Math.max(0, (Number(progress.total) - current) * (vaultTaskETA.averageMS ?? 0))
+		const eta = vaultRefreshCancelRequested ? 'Saving results already received...' : vaultTaskETA.averageMS === null ? 'Estimating time remaining...' : `Estimated time remaining: ${formatVaultTaskETA(remaining)}`
+		const subtitle = vaultRefreshCancelRequested ? 'Stopping after the current ModHub request and saving results already received...' : undefined
+		taskOptions = { cancellable : true, cancelRequested : vaultRefreshCancelRequested, eta, subtitle }
+	}
+	setVaultBusy(label, value, taskOptions)
+	if ( progress.operation === 'moveFolder' ) {
+		MA.byIdText('vaultStatus', label)
+	}
+	if ( progress.operation === 'importCollections' ) {
+		MA.byIdText('vaultStatus', label)
+	}
+	if ( progress.operation === 'vaultZipBackup' ) {
+		MA.byIdText('vaultStatus', label)
+		MA.byIdText('vaultImportStatus', label)
+	}
+	if ( progress.operation === 'copyBatchToCollection' ) {
+		const status = MA.byId('vaultBulkCopyStatus')
+		if ( status !== null ) { status.textContent = label }
+	}
+}
+
+function formatVaultTaskETA(milliseconds) {
+	const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000))
+	const hours = Math.floor(totalSeconds / 3600)
+	const minutes = Math.floor((totalSeconds % 3600) / 60)
+	const seconds = totalSeconds % 60
+	if ( hours > 0 ) { return `${hours} hr ${minutes} min` }
+	if ( minutes > 0 ) { return `${minutes} min ${seconds} sec` }
+	return `${seconds} sec`
 }
 
 function setVaultInteractionLocked(locked) {
@@ -101,8 +215,73 @@ function setVaultInteractionLocked(locked) {
 	void updateCleanupSelectionPreview()
 }
 
+function vaultConfirm(message, options = {}) {
+	const dialog = MA.byId('vaultConfirmDialog')
+	const title = MA.byId('vaultConfirmTitle')
+	const messageNode = MA.byId('vaultConfirmMessage')
+	const okButton = MA.byId('vaultConfirmOk')
+	const cancelButton = MA.byId('vaultConfirmCancel')
+	if ( dialog === null || title === null || messageNode === null || okButton === null || cancelButton === null ) {
+		return Promise.resolve(false)
+	}
+
+	const previouslyFocused = document.activeElement
+	title.textContent = options.title ?? 'Confirm action'
+	messageNode.textContent = message
+	okButton.textContent = options.okText ?? 'OK'
+	cancelButton.textContent = options.cancelText ?? 'Cancel'
+	cancelButton.hidden = options.hideCancel === true
+	okButton.className = `btn ${options.okClass ?? 'btn-primary'}`
+
+	return new Promise((resolve) => {
+		const closeHandler = () => {
+			dialog.removeEventListener('close', closeHandler)
+			resolve(dialog.returnValue === 'confirm')
+			cancelButton.hidden = false
+			if ( previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected ) {
+				previouslyFocused.focus({ preventScroll : true })
+			}
+		}
+		dialog.addEventListener('close', closeHandler)
+		dialog.showModal()
+		okButton.focus({ preventScroll : true })
+	})
+}
+
+function showVaultCloseBlocked(payload = {}) {
+	const blockers = Array.isArray(payload.blockers) && payload.blockers.length !== 0 ? payload.blockers : ['Background task']
+	const blockerText = blockers.map((blocker) => `- ${blocker}`).join('\n')
+	void vaultConfirm(
+		`The Vault screen needs to stay open until the current work finishes.\n\nCurrently running:\n${blockerText}`,
+		{
+			hideCancel : true,
+			okClass    : 'btn-success',
+			okText     : 'Keep Vault open',
+			title      : 'Vault is busy',
+		}
+	)
+}
+
 function uniqueValues(values) {
 	return [...new Set(values.filter((value) => typeof value === 'string' && value !== ''))]
+}
+
+function modHubCategorySegments(value) {
+	if ( Array.isArray(value) ) { return value.flatMap((part) => modHubCategorySegments(part)) }
+	if ( typeof value !== 'string' || value.trim() === '' ) { return [] }
+	return value.split(/\s+(?:>|-)\s+/u).map((part) => part.trim()).filter((part) => part !== '')
+}
+
+function modHubCategoryPathsForEntries(entries) {
+	const paths = new Map()
+	for ( const entry of entries ) {
+		for ( const value of [...(entry.modHubCategoryPaths ?? []), ...(entry.modHubCategories ?? [])] ) {
+			const segments = modHubCategorySegments(value)
+			if ( segments.length === 0 ) { continue }
+			paths.set(segments.map((segment) => segment.toLocaleLowerCase()).join('/'), segments)
+		}
+	}
+	return [...paths.values()]
 }
 
 function friendlyStoreItemType(value) {
@@ -291,6 +470,7 @@ function renderVaultTagChips(container, tags, removable = false) {
 			removeButton.type = 'button'
 			removeButton.dataset.tagIndex = index.toString()
 			removeButton.setAttribute('aria-label', `Remove ${tag}`)
+			removeButton.title = `Remove ${tag} from this mod's unsaved tag list.`
 			removeButton.textContent = 'x'
 			chip.appendChild(removeButton)
 		}
@@ -308,6 +488,7 @@ function renderExistingVaultTagChips(row, selectedTags) {
 		chip.type = 'button'
 		chip.textContent = tag
 		chip.setAttribute('aria-label', `Remove selected existing tag ${tag}`)
+		chip.title = `Remove ${tag} from the selected existing tags.`
 		chip.addEventListener('click', () => {
 			setSelectedExistingVaultTags(row, selectedExistingVaultTagsFromRow(row).filter((selectedTag) => selectedTag !== tag))
 			renderExistingVaultTagOptions(row, vaultTagsFromRow(row))
@@ -393,11 +574,35 @@ function renderVaultTags(row, tags) {
 	badge.classList.toggle('d-none', cleanTags.length === 0)
 	toggle.textContent = cleanTags.length === 0 ? 'Add tags' : 'Edit tags'
 	clearButton.disabled = cleanTags.length === 0
+	enableTooltips(row)
 }
 
 function setButtonState(button, disabled, text) {
 	button.disabled = disabled
 	button.textContent = text
+}
+
+function logVaultPerformance(message) {
+	if ( typeof window.main_IPC?.performance === 'function' ) {
+		window.main_IPC.performance(message)
+		return
+	}
+	if ( typeof window.log?.log === 'function' ) {
+		window.log.log(`performance >> ${message}`)
+	}
+}
+
+function markVaultUserActivity(reason = 'vault') {
+	const now = performance.now()
+	if ( now - vaultUserActivityLastSent < 800 ) { return }
+	vaultUserActivityLastSent = now
+	if ( typeof window.vault_IPC?.userActivity === 'function' ) {
+		window.vault_IPC.userActivity(reason)
+		return
+	}
+	if ( typeof window.main_IPC?.userActivity === 'function' ) {
+		window.main_IPC.userActivity(reason)
+	}
 }
 
 function focusVaultSearch() {
@@ -416,10 +621,10 @@ function visibleVaultGroups() {
 }
 
 function captureVaultViewState() {
+	const list = MA.byId('vaultList')
 	return {
 		openGroups : visibleVaultGroups(),
-		scrollX    : window.scrollX,
-		scrollY    : window.scrollY,
+		scrollTop  : list?.scrollTop ?? 0,
 	}
 }
 
@@ -435,7 +640,8 @@ function restoreVaultViewState(state = {}) {
 		}
 		if ( toggle !== null ) { toggle.setAttribute('aria-expanded', 'true') }
 	}
-	window.scrollTo(state.scrollX ?? window.scrollX, state.scrollY ?? window.scrollY)
+	const list = MA.byId('vaultList')
+	if ( list !== null ) { list.scrollTop = state.scrollTop ?? list.scrollTop }
 }
 
 function cleanListText(values, fallback = 'none') {
@@ -517,6 +723,22 @@ function dateRangeMatches(timestamp, range) {
 		default :
 			return true
 	}
+}
+
+function recentlyAddedMatches(timestamp, range) {
+	if ( range === '' ) { return true }
+	if ( timestamp <= 0 ) { return false }
+	const ageMs = Date.now() - timestamp
+	const rangeMs = { '7d' : 7 * 24 * 60 * 60 * 1000, '24h' : 24 * 60 * 60 * 1000, '30d' : 30 * 24 * 60 * 60 * 1000 }[range]
+	return Number.isFinite(rangeMs) && ageMs >= 0 && ageMs <= rangeMs
+}
+
+function updateRecentlyAddedFilterButton() {
+	const button = MA.byId('vaultAddedFilterOpen')
+	const label = { '' : 'Any time', '7d' : 'Last 7 days', '24h' : 'Last 24 hours', '30d' : 'Last month' }[vaultAddedFilter]
+	button.textContent = `Recently added: ${label}`
+	button.classList.toggle('active', vaultAddedFilter !== '')
+	button.setAttribute('aria-pressed', (vaultAddedFilter !== '').toString())
 }
 
 function compareVaultGroups(left, right, sortMode) {
@@ -770,13 +992,18 @@ function nextFrame() {
 	return new Promise((resolve) => { requestAnimationFrame(resolve) })
 }
 
+function nextTask() {
+	return new Promise((resolve) => { window.setTimeout(resolve, 0) })
+}
+
 function modIconHTML(icon) {
 	const iconSource = DATA.escapeSpecial(DATA.iconMaker(icon))
-	return `<img alt="" class="vault-mod-logo" decoding="async" src="${iconSource}">`
+	return `<img alt="" class="vault-mod-logo" decoding="async" draggable="false" fetchpriority="high" height="68" src="${iconSource}" width="68">`
 }
 
 function storePreviewIconSource(icon) {
 	if ( typeof icon !== 'string' || icon === '' ) { return DATA.iconMaker(icon) }
+	if ( /^https:\/\//iu.test(icon) ) { return icon }
 	if ( icon.startsWith('data:') ) { return icon.replace(/^(data:[^,]+,)\s*/u, '$1') }
 	if ( icon.startsWith('$data') ) {
 		const iconPointer = icon.replace('.png', '.dds')
@@ -790,25 +1017,63 @@ function storePreviewIconSource(icon) {
 	return DATA.iconMaker(icon)
 }
 
-function storeItemPreviewHTML(previews, maxItems = 6) {
+function storeItemPreviewHTML(previews, maxItems = 6, label = 'Store item preview') {
 	if ( !Array.isArray(previews) || previews.length === 0 ) { return '' }
 
 	const gallery = previews.map((preview) => ({
-		icon : preview?.icon,
-		name : preview?.name || 'Store item',
+		icon : preview?.icon ?? preview?.url,
+		name : preview?.name || label,
 	}))
-	const encodedGallery = DATA.escapeSpecial(encodeURIComponent(JSON.stringify(gallery)))
+	const galleryID = `vaultPreviewGallery${++vaultPreviewGallerySequence}`
+	vaultPreviewGalleries.set(galleryID, gallery)
 	const imageHTML = gallery.slice(0, maxItems).map((preview, index) => {
-		const iconSource = DATA.escapeSpecial(storePreviewIconSource(preview.icon))
-		const title = DATA.escapeSpecial(preview.name || 'Store item')
-		return `<button type="button" class="vault-store-preview-button" data-vault-preview-index="${index}" title="Open preview: ${title}"><img alt="" decoding="async" src="${iconSource}"></button>`
+		const title = DATA.escapeSpecial(preview.name || label)
+		return `<button type="button" class="vault-store-preview-button" data-vault-preview-index="${index}" title="Open preview: ${title}"><img alt="" data-vault-preview-thumb="${index}" decoding="async" draggable="false" fetchpriority="low" height="54" width="54"></button>`
 	})
 	const remaining = gallery.length - maxItems
 	if ( remaining > 0 ) {
 		imageHTML.push(`<button type="button" class="vault-store-preview-more" data-vault-preview-index="${maxItems}" title="Open all ${gallery.length} previews">+${remaining}</button>`)
 	}
 
-	return `<div class="vault-store-preview mt-2" data-vault-preview-gallery="${encodedGallery}">${imageHTML.join('')}</div>`
+	return `<div class="vault-store-preview mt-2" data-vault-preview-gallery="${galleryID}">${imageHTML.join('')}</div>`
+}
+
+function observeVaultPreviewThumbnails(parent) {
+	const images = parent.querySelectorAll('img[data-vault-preview-thumb]')
+	if ( images.length === 0 ) { return }
+	if ( typeof IntersectionObserver === 'undefined' ) {
+		for ( const image of images ) { loadVaultPreviewThumbnail(image) }
+		return
+	}
+	if ( vaultPreviewObserver === null ) {
+		vaultPreviewObserver = new IntersectionObserver((observed) => {
+			for ( const item of observed ) {
+				if ( !item.isIntersecting ) { continue }
+				loadVaultPreviewThumbnail(item.target)
+				vaultPreviewObserver.unobserve(item.target)
+			}
+		}, { root : MA.byId('vaultList'), rootMargin : '240px 0px' })
+	}
+	for ( const image of images ) { vaultPreviewObserver.observe(image) }
+}
+
+function loadVaultPreviewThumbnail(image) {
+	const galleryID = image.closest('[data-vault-preview-gallery]')?.dataset.vaultPreviewGallery
+	const index = Number.parseInt(image.dataset.vaultPreviewThumb, 10)
+	const preview = vaultPreviewGalleries.get(galleryID)?.[index]
+	if ( preview === undefined ) { return }
+	image.src = storePreviewIconSource(preview.icon)
+	image.removeAttribute('data-vault-preview-thumb')
+}
+
+function modHubScreenshotsHTML(screenshots, maxItems = 6) {
+	if ( !Array.isArray(screenshots) || screenshots.length === 0 ) { return '' }
+	return `
+		<div class="small text-body-secondary mt-2">ModHub screenshots</div>
+	${storeItemPreviewHTML(screenshots.map((screenshot) => ({
+		icon : screenshot.url,
+		name : screenshot.name || 'ModHub screenshot',
+	})), maxItems, 'ModHub screenshot')}`
 }
 
 function renderVaultPreview() {
@@ -816,14 +1081,15 @@ function renderVaultPreview() {
 	if ( item === undefined ) { return }
 
 	MA.byId('vaultPreviewImage').src = storePreviewIconSource(item.icon)
-	MA.byId('vaultPreviewImage').alt = item.name || 'Store item preview'
-	MA.byIdText('vaultPreviewTitle', item.name || 'Store item preview')
+	MA.byId('vaultPreviewImage').alt = item.name || 'Preview'
+	MA.byIdText('vaultPreviewTitle', item.name || 'Preview')
 	MA.byIdText('vaultPreviewCaption', `${vaultPreviewIndex + 1} of ${vaultPreviewItems.length}`)
 	MA.byId('vaultPreviewPrevious').disabled = vaultPreviewIndex === 0
 	MA.byId('vaultPreviewNext').disabled = vaultPreviewIndex >= vaultPreviewItems.length - 1
 }
 
 function showVaultPreviewGallery(previews, startIndex = 0) {
+	markVaultUserActivity('vault-preview')
 	vaultPreviewItems = Array.isArray(previews) ? previews : []
 	if ( vaultPreviewItems.length === 0 ) { return }
 
@@ -839,15 +1105,9 @@ function openVaultPreview(event) {
 	if ( trigger === null ) { return false }
 
 	const gallery = trigger.closest('[data-vault-preview-gallery]')
-	const serialized = gallery?.dataset.vaultPreviewGallery
-	if ( !serialized ) { return false }
-
-	try {
-		showVaultPreviewGallery(JSON.parse(decodeURIComponent(serialized)), Number.parseInt(trigger.dataset.vaultPreviewIndex, 10) || 0)
-	} catch (err) {
-		// eslint-disable-next-line no-console
-		console.warn('Unable to open Vault preview gallery', err)
-	}
+	const previews = vaultPreviewGalleries.get(gallery?.dataset.vaultPreviewGallery)
+	if ( !Array.isArray(previews) ) { return false }
+	showVaultPreviewGallery(previews, Number.parseInt(trigger.dataset.vaultPreviewIndex, 10) || 0)
 	return true
 }
 
@@ -953,9 +1213,168 @@ function updateVaultSelectionControls() {
 	const bulkTarget = MA.byId('vaultBulkCopyTarget')
 	const bulkButton = MA.byId('vaultBulkCopyButton')
 	const selectionBar = MA.byId('vaultSelectionBar')
-	MA.byIdText('vaultSelectedCount', `Selected Vault ZIPs: ${selectedCount}`)
+	MA.byIdText('vaultSelectedCount', `Selected mods: ${selectedCount}`)
 	bulkButton.disabled = selectedCount === 0 || bulkTarget.value === ''
 	selectionBar.classList.toggle('d-none', selectedCount === 0)
+	syncVaultSelectionCheckboxes()
+	void updateVaultSelectionSummary()
+	updateVaultGroupSelectionDisplay()
+}
+
+function selectedVaultEntries() {
+	return vaultEntries.filter((entry) => vaultSelectedHashes.has(entry.hash))
+}
+
+function vaultCopyEntryLabel(entry, hash = '') {
+	return entry?.fileName ?? entry?.modNames?.[0] ?? (hash || 'Vault ZIP')
+}
+
+async function updateVaultSelectionSummary() {
+	const selectedSizeElement = MA.byId('vaultSelectedSize')
+	if ( selectedSizeElement === null ) { return }
+	const selectedSize = selectedVaultEntries().reduce((sum, entry) => sum + (entry.size ?? 0), 0)
+	MA.byIdText('vaultSelectedSize', `Total selected size: ${await DATA.bytesToHR(selectedSize)}`)
+}
+
+function mergeModHubScreenshots(entries, limit = 8) {
+	const screenshots = []
+	const seenImages = new Set()
+	for ( const screenshot of entries.flatMap((entry) => entry.modHubScreenshots ?? [])) {
+		if ( typeof screenshot?.url !== 'string' || screenshot.url === '' || seenImages.has(screenshot.url) ) { continue }
+		seenImages.add(screenshot.url)
+		screenshots.push({
+			name : typeof screenshot.name === 'string' && screenshot.name !== '' ? screenshot.name : 'ModHub screenshot',
+			url  : screenshot.url,
+		})
+		if ( screenshots.length >= limit ) { break }
+	}
+	return screenshots
+}
+
+function updateVaultGroupSelectionDisplay() {
+	for ( const row of MA.byId('vaultList').querySelectorAll('.vault-group-row') ) {
+		const hashes = groupRowHashes(row)
+		for ( const checkbox of row.querySelectorAll('.vault-copy-check') ) {
+			checkbox.checked = vaultSelectedHashes.has(checkbox.value)
+		}
+		row.classList.toggle('vault-group-selected', hashes.some((hash) => vaultSelectedHashes.has(hash)))
+	}
+}
+
+function syncVaultSelectionCheckboxes() {
+	for ( const checkbox of MA.byId('vaultList').querySelectorAll('.vault-copy-check') ) {
+		checkbox.checked = vaultSelectedHashes.has(checkbox.value)
+	}
+}
+
+function vaultGroupRowsInDisplayOrder() {
+	return [...MA.byId('vaultList').querySelectorAll('.vault-group-row')]
+}
+
+function groupRowHashes(row) {
+	try {
+		const hashes = JSON.parse(row.dataset.hashes ?? '[]')
+		if ( Array.isArray(hashes) ) { return hashes.filter((hash) => typeof hash === 'string' && hash !== '') }
+	} catch {
+		// Fall through to the primary hash.
+	}
+	const hash = row.dataset.hash ?? ''
+	return hash === '' ? [] : [hash]
+}
+
+function groupRowMatchesHash(row, hash) {
+	return hash !== '' && groupRowHashes(row).includes(hash)
+}
+
+function isVaultRowActionTarget(target) {
+	return target.closest([
+		'a',
+		'button',
+		'input',
+		'label',
+		'select',
+		'textarea',
+		'.dropdown',
+		'.dropdown-menu',
+		'.vault-file-row',
+		'.vault-group-body',
+		'.vault-note-panel',
+		'.vault-tags-panel',
+		'.vault-store-preview',
+		'.vault-store-preview-more',
+	].join(', ')) !== null
+}
+
+function selectedVaultGroupModNames() {
+	return vaultGroupRowsInDisplayOrder()
+		.filter((row) => groupRowHashes(row).some((hash) => vaultSelectedHashes.has(hash)))
+		.map((row) => row.dataset.modName ?? row.dataset.fileName ?? 'selected mod')
+}
+
+function updateVaultGroupSelectionStatus(actionText) {
+	const selectedCount = vaultSelectedHashes.size
+	const names = selectedVaultGroupModNames()
+	const previewNames = names.slice(0, 3).join(', ')
+	const extraText = names.length > 3 ? `, and ${names.length - 3} more` : ''
+	const selectionText = previewNames === '' ? `${selectedCount} Vault ZIP${selectedCount === 1 ? '' : 's'}` : `${previewNames}${extraText}`
+	MA.byIdText('vaultStatus', `${actionText} ${selectionText}. The copy action uses each selected mod's newest stored ZIP by default.`)
+}
+
+function selectVaultGroupRange(row, shouldAdd) {
+	const clickedHash = row?.dataset.hash ?? ''
+	if ( clickedHash === '' ) { return }
+	const rows = vaultGroupRowsInDisplayOrder()
+	let anchorIndex = rows.findIndex((candidate) => groupRowMatchesHash(candidate, vaultSelectionAnchorHash))
+	const clickedIndex = rows.indexOf(row)
+	if ( clickedIndex === -1 ) { return }
+	if ( anchorIndex === -1 ) {
+		anchorIndex = clickedIndex
+		vaultSelectionAnchorHash = clickedHash
+	}
+	const [startIndex, endIndex] = [Math.min(anchorIndex, clickedIndex), Math.max(anchorIndex, clickedIndex)]
+	const rangeHashes = rows.slice(startIndex, endIndex + 1)
+		.map((candidate) => candidate.dataset.hash ?? '')
+		.filter((hash) => hash !== '')
+	if ( !shouldAdd ) { vaultSelectedHashes.clear() }
+	for ( const hash of rangeHashes ) { vaultSelectedHashes.add(hash) }
+	syncVaultSelectionCheckboxes()
+	updateVaultSelectionControls()
+	updateVaultGroupSelectionStatus(`Selected ${rangeHashes.length} mod${rangeHashes.length === 1 ? '' : 's'}:`)
+}
+
+function selectVaultGroupLatest(row, event = {}) {
+	const hash = row?.dataset.hash ?? ''
+	if ( hash === '' ) { return }
+	if ( event.altKey === true ) {
+		vaultSelectedHashes.clear()
+		vaultSelectedHashes.add(hash)
+		vaultSelectionAnchorHash = hash
+		syncVaultSelectionCheckboxes()
+		updateVaultSelectionControls()
+		updateVaultGroupSelectionStatus('Selected only:')
+		return
+	}
+	const isToggle = event.ctrlKey === true || event.metaKey === true
+	if ( event.shiftKey === true ) {
+		selectVaultGroupRange(row, isToggle)
+		return
+	}
+	if ( !isToggle ) { return }
+	if ( vaultSelectedHashes.has(hash) ) {
+		vaultSelectedHashes.delete(hash)
+	} else {
+		vaultSelectedHashes.add(hash)
+	}
+	vaultSelectionAnchorHash = hash
+	syncVaultSelectionCheckboxes()
+	updateVaultSelectionControls()
+	updateVaultGroupSelectionStatus('Updated selection:')
+}
+
+function toggleVaultGroupVersions(row) {
+	const body = row?.querySelector('.vault-group-body')
+	if ( body === null || typeof body === 'undefined' ) { return }
+	bootstrap.Collapse.getOrCreateInstance(body, { toggle : false }).toggle()
 }
 
 function refreshBulkCopyTarget() {
@@ -975,14 +1394,18 @@ function pruneVaultSelection() {
 }
 
 function enableTooltips(parent) {
-	for ( const element of parent.querySelectorAll('[data-bs-toggle="tooltip"]') ) {
-		new bootstrap.Tooltip(element)
+	const elements = new Set([
+		...parent.querySelectorAll('[data-bs-toggle="tooltip"]'),
+		...parent.querySelectorAll('button[title]'),
+	])
+	for ( const element of elements ) {
+		bootstrap.Tooltip.getOrCreateInstance(element)
 	}
 }
 
 function enableTooltipElements(elements) {
 	for ( const element of elements ) {
-		new bootstrap.Tooltip(element)
+		bootstrap.Tooltip.getOrCreateInstance(element)
 	}
 }
 
@@ -1015,10 +1438,12 @@ function groupEntries(entries) {
 		const gameVersions = uniqueValues(group.entries.flatMap((entry) => gameVersionsForEntry(entry)))
 		const gameLabels = gameVersionLabels(gameVersions)
 		const modHubCategories = uniqueValues(group.entries.flatMap((entry) => entry.modHubCategories ?? []))
+		const modHubCategoryPaths = modHubCategoryPathsForEntries(group.entries)
 		const modHubReleasedDates = uniqueValues(group.entries.flatMap((entry) => entry.modHubReleasedDates ?? []))
 		const modTypes = uniqueValues(group.entries.flatMap((entry) => entry.modTypes ?? []))
 		const sources = uniqueValues(group.entries.flatMap((entry) => entry.sources ?? []).map((source) => friendlySourceName(source)))
 		const sourceTypes = sourceTypesForEntries(group.entries)
+		const modHubScreenshots = mergeModHubScreenshots(sortedEntries)
 		const storeItemPreviews = mergeStoreItemPreviews(sortedEntries)
 		const storeItemTypes = friendlyStoreItemTypes(group.entries.flatMap((entry) => entry.storeItemTypes ?? []))
 		const note = vaultNotes[vaultNoteKey(group.modName)]?.note ?? ''
@@ -1042,6 +1467,7 @@ function groupEntries(entries) {
 			brands.join(' '),
 			equipmentSpecText(equipmentSpecs),
 			modHubCategories.join(' '),
+			modHubCategoryPaths.flat().join(' '),
 			modHubReleasedDates.join(' '),
 			modTypes.join(' '),
 			sources.join(' '),
@@ -1050,6 +1476,7 @@ function groupEntries(entries) {
 			group.entries.map((entry) => entry.sourceURL).join(' '),
 			group.entries.map((entry) => `${entry.modHubLatestVersion ?? ''} ${entry.modHubStatus ?? ''}`).join(' '),
 			group.entries.map((entry) => (entry.storeItemPreviews ?? []).map((preview) => preview.name).join(' ')).join(' '),
+			group.entries.map((entry) => (entry.modHubScreenshots ?? []).map((screenshot) => screenshot.name).join(' ')).join(' '),
 			group.entries.map((entry) => entry.hash).join(' '),
 		].join(' '))
 		return {
@@ -1070,7 +1497,9 @@ function groupEntries(entries) {
 			hasUpdate,
 			hasVaultUpdate,
 			modHubCategories,
+			modHubCategoryPaths,
 			modHubReleasedDates,
+			modHubScreenshots,
 			modIcon,
 			modTypes,
 			note,
@@ -1133,10 +1562,8 @@ function filterEntries() {
 	const authorFilter = MA.byId('vaultAuthorFilter').value
 	const typeFilter = MA.byId('vaultTypeFilter').value
 	const categoryFilter = MA.byId('vaultCategoryFilter').value
-	const modHubCategoryFilter = MA.byId('vaultModHubCategoryFilter').value
 	const collectionFilter = MA.byId('vaultCollectionFilter').value
 	const gameVersionFilter = MA.byId('vaultGameVersionFilter').value
-	const tagFilter = MA.byId('vaultTagFilter').value
 	const noteFilter = MA.byId('vaultNoteFilter').value
 	const rollbackFilter = MA.byId('vaultRollbackFilter').value
 	const brandFilter = MA.byId('vaultBrandFilter').value
@@ -1146,6 +1573,7 @@ function filterEntries() {
 	const updateFilter = MA.byId('vaultUpdateFilter').value
 	const updatedFilter = MA.byId('vaultUpdatedFilter').value
 	const sortMode = MA.byId('vaultSortFilter').value
+	const selectedTagKeys = [...vaultTagSelections]
 	const groups = groupEntries(vaultEntries)
 	// Each independent Vault filter contributes one simple predicate branch.
 	// eslint-disable-next-line complexity
@@ -1158,15 +1586,17 @@ function filterEntries() {
 		(storeItemTypeFilter === '' || group.storeItemTypes.includes(storeItemTypeFilter)) &&
 		rangeMatches(group.equipmentSpecs, horsepowerFilter, 'horsepowerMin', 'horsepowerMax') &&
 		rangeMatches(group.equipmentSpecs, priceFilter, 'priceMin', 'priceMax') &&
-		(modHubCategoryFilter === '' || group.modHubCategories.includes(modHubCategoryFilter)) &&
+		(selectedTagKeys.length === 0 || (vaultTagMatchMode === 'all' ?
+			selectedTagKeys.every((key) => vaultGroupMatchesTag(group, key)) :
+			selectedTagKeys.some((key) => vaultGroupMatchesTag(group, key)))) &&
 		(collectionFilter === '' || group.collectionFilterNames.includes(collectionFilter)) &&
 		(gameVersionFilter === '' || group.gameVersions.includes(gameVersionFilter)) &&
-		(tagFilter === '' || group.customTags.includes(tagFilter)) &&
 		(vaultSourceFilter === '' || group.sourceTypes.includes(vaultSourceFilter)) &&
 		groupHasHealthIssue(group, vaultHealthFilter) &&
 		(noteFilter === '' || (noteFilter === 'with' && group.hasNote) || (noteFilter === 'without' && !group.hasNote)) &&
 		(rollbackFilter === '' || (rollbackFilter === 'with' && group.hasRollback) || (rollbackFilter === 'without' && !group.hasRollback)) &&
 		(updateFilter === '' || (updateFilter === 'available' && group.hasVaultUpdate) || (updateFilter === 'none' && !group.hasVaultUpdate)) &&
+		recentlyAddedMatches(group.createdTime, vaultAddedFilter) &&
 		dateRangeMatches(group.updatedTime, updatedFilter)
 	).sort((left, right) => compareVaultGroups(left, right, sortMode))
 }
@@ -1176,6 +1606,7 @@ function displayedVaultGroups() {
 }
 
 async function renderFilteredVault({ keepVisibleLimit = false } = {}) {
+	markVaultUserActivity('vault-render')
 	if ( !keepVisibleLimit ) { vaultVisibleGroupLimit = VAULT_RENDER_BATCH_SIZE }
 	await renderVault(filterEntries(), { keepVisibleLimit })
 }
@@ -1189,6 +1620,7 @@ function scheduleFilteredVaultRender() {
 }
 
 async function showMoreVaultGroups() {
+	markVaultUserActivity('vault-show-more')
 	const renderSequence = vaultRenderSequence
 	const oldLimit = Math.min(vaultVisibleGroupLimit, vaultFilteredGroups.length)
 	const button = MA.byId('vaultShowMore')
@@ -1217,10 +1649,15 @@ function setSourceFilter(sourceType, shouldRender = true) {
 function clearQuickFilters(shouldRender = true) {
 	MA.byId('vaultTextFilter').value = ''
 	MA.byId('vaultCollectionFilter').value = ''
-	MA.byId('vaultTagFilter').value = ''
+	vaultTagSelections.clear()
+	vaultTagTreeQuery = ''
+	MA.byId('vaultTagTreeSearch').value = ''
+	renderVaultTagTree(true)
 	MA.byId('vaultNoteFilter').value = ''
 	MA.byId('vaultRollbackFilter').value = ''
 	MA.byId('vaultUpdateFilter').value = ''
+	vaultAddedFilter = ''
+	updateRecentlyAddedFilterButton()
 	MA.byId('vaultSortFilter').value = 'name-asc'
 	if ( shouldRender ) { renderFilteredVault() }
 }
@@ -1230,7 +1667,6 @@ function clearAdvancedFilters(shouldRender = true) {
 	MA.byId('vaultTypeFilter').value = ''
 	MA.byId('vaultBrandFilter').value = ''
 	MA.byId('vaultCategoryFilter').value = ''
-	MA.byId('vaultModHubCategoryFilter').value = ''
 	MA.byId('vaultHorsepowerFilter').value = ''
 	MA.byId('vaultPriceFilter').value = ''
 	MA.byId('vaultStoreItemTypeFilter').value = ''
@@ -1262,15 +1698,32 @@ function bindCollapseToggle(panelID, buttonID, focusID = null) {
 	setOpenState(panel.classList.contains('show'))
 }
 
+function bindOffcanvasToggle(panelID, buttonID, focusID = null) {
+	const panel = MA.byId(panelID)
+	const button = MA.byId(buttonID)
+	const setOpenState = (isOpen) => {
+		button.classList.toggle('active', isOpen)
+		button.setAttribute('aria-expanded', isOpen.toString())
+		button.setAttribute('aria-pressed', isOpen.toString())
+	}
+	panel.addEventListener('shown.bs.offcanvas', () => {
+		setOpenState(true)
+		if ( focusID !== null ) { MA.byId(focusID)?.focus() }
+	})
+	panel.addEventListener('hidden.bs.offcanvas', () => { setOpenState(false) })
+	setOpenState(panel.classList.contains('show'))
+}
+
 function versionLabel(entry) {
 	const version = primaryVersion(entry)
 	if ( version === '' ) { return 'Version unknown' }
 	return `Version ${version}`
 }
 
-async function renderFileRows(entries, groupIndex, customTags = []) {
+async function renderFileRows(entries, groupIndex, customTags = [], startIndex = 0) {
 	// eslint-disable-next-line complexity
-	const rows = await Promise.all(entries.map(async (entry, entryIndex) => {
+	const rows = await Promise.all(entries.map(async (entry, localIndex) => {
+		const entryIndex = startIndex + localIndex
 		const size = await DATA.bytesToHR(entry.size ?? 0)
 		const detailsId = `vaultDetails_${groupIndex}_${entryIndex}`
 		const modHubDisplay = modHubStatusDisplay(entry)
@@ -1280,8 +1733,8 @@ async function renderFileRows(entries, groupIndex, customTags = []) {
 			categoryBadges   : makeBadges(entry.itemCategories ?? [], 'text-bg-info', 'category'),
 			collectionBadges : makeBadges(entry.collections ?? [], 'text-bg-secondary', 'collection'),
 			customTagBadges  : makeBadges(customTags, 'text-bg-info', 'custom-tag'),
-			deleteButton     : canDelete ? '<button class="btn btn-sm btn-outline-danger vault-delete-request" title="Permanently delete this cleanable ZIP from the Vault." type="button">Delete ZIP</button>' : '',
-			deleteConfirmation : canDelete ? '<div class="alert alert-danger d-none mt-2 mb-0 vault-delete-confirmation"><div class="small mb-2">Permanently delete this ZIP from the Vault? This action is logged and cannot be undone.</div><div class="d-flex flex-wrap gap-2"><button class="btn btn-sm btn-danger vault-delete-confirm" type="button">Delete permanently</button><button class="btn btn-sm btn-outline-secondary vault-delete-cancel" type="button">Cancel</button></div></div>' : '',
+			deleteButton     : canDelete ? '<button class="btn btn-sm btn-outline-danger vault-delete-request" title="Start the confirmation step for deleting this cleanable ZIP from the Vault." type="button">Delete ZIP</button>' : '',
+			deleteConfirmation : canDelete ? '<div class="alert alert-danger d-none mt-2 mb-0 vault-delete-confirmation"><div class="small mb-2">Permanently delete this ZIP from the Vault? This action is logged and cannot be undone.</div><div class="d-flex flex-wrap gap-2"><button class="btn btn-sm btn-danger vault-delete-confirm" title="Permanently delete this ZIP from the managed Vault folder." type="button">Delete permanently</button><button class="btn btn-sm btn-outline-secondary vault-delete-cancel" title="Cancel deletion and keep this ZIP in the Vault." type="button">Cancel</button></div></div>' : '',
 			equipmentSpecLine : equipmentSpecHTML(entry.equipmentSpecs ?? {}),
 			fileName         : DATA.escapeSpecial(entry.fileName ?? ''),
 			filePath         : DATA.escapeSpecial(entry.filePath ?? ''),
@@ -1293,6 +1746,7 @@ async function renderFileRows(entries, groupIndex, customTags = []) {
 			modHubIDs        : DATA.escapeSpecial((entry.modHubIDs ?? []).join(', ') || 'none'),
 			modHubMatch      : DATA.escapeSpecial(`${entry.modHubMatchMethod ?? 'unmatched'} (${entry.modHubMatchConfidence ?? 'none'} confidence)`),
 			modHubReleasedDates : DATA.escapeSpecial((entry.modHubReleasedDates ?? []).join(', ') || 'none'),
+			modHubScreenshots : modHubScreenshotsHTML(entry.modHubScreenshots ?? [], 8),
 			modHubStatusBadge : modHubDisplay.badge,
 			modHubStatusLine : modHubDisplay.line,
 			modHubVersions   : DATA.escapeSpecial((entry.modHubVersions ?? []).join(', ') || 'none'),
@@ -1319,6 +1773,7 @@ async function renderFileRows(entries, groupIndex, customTags = []) {
 		keepButton.dataset.hash = entry.hash ?? ''
 		keepButton.dataset.keepPinned = entry.keepPinned ? 'false' : 'true'
 		keepButton.textContent = entry.keepPinned ? 'Unkeep ZIP' : 'Keep ZIP'
+		keepButton.title = entry.keepPinned ? 'Allow this ZIP to be removed by future cleanup if it becomes eligible.' : 'Protect this ZIP from automatic cleanup.'
 		keepButton.classList.toggle('btn-outline-warning', entry.keepPinned === true)
 		keepButton.classList.toggle('btn-outline-secondary', entry.keepPinned !== true)
 		for ( const deleteButton of row.querySelectorAll('.vault-delete-request, .vault-delete-confirm') ) {
@@ -1340,20 +1795,53 @@ async function renderFileRows(entries, groupIndex, customTags = []) {
 }
 
 async function ensureVaultGroupRows(body) {
+	markVaultUserActivity('vault-expand-group')
 	if ( body.dataset.loaded === 'true' || body.dataset.loading === 'true' ) { return }
 	const groupData = vaultGroupRows.get(body.id)
 	if ( typeof groupData === 'undefined' ) { return }
 
 	body.dataset.loading = 'true'
-	body.innerHTML = '<div class="text-body-secondary p-3">Loading stored ZIP details...</div>'
+	const startedAt = performance.now()
+	body.innerHTML = `<div class="text-body-secondary p-3">Loading stored ZIP details (0 of ${groupData.entries.length.toLocaleString()})...</div>`
 	await nextFrame()
-	const rows = await renderFileRows(groupData.entries, groupData.groupIndex, groupData.customTags)
-	if ( !body.isConnected ) { return }
-	body.innerHTML = rows
+	let renderedCount = 0
+	for ( let startIndex = 0; startIndex < groupData.entries.length; startIndex += VAULT_FILE_ROW_CHUNK_SIZE ) {
+		const entries = groupData.entries.slice(startIndex, startIndex + VAULT_FILE_ROW_CHUNK_SIZE)
+		// Keep chunk rendering sequential so rows and progress remain in display order.
+		// eslint-disable-next-line no-await-in-loop
+		const rows = await renderFileRows(entries, groupData.groupIndex, groupData.customTags, startIndex)
+		if ( !body.isConnected ) { return }
+		if ( startIndex === 0 ) { body.replaceChildren() }
+		const fragment = document.createElement('div')
+		fragment.innerHTML = rows
+		const addedRows = [...fragment.children]
+		body.append(...addedRows)
+		for ( const row of addedRows ) { observeVaultPreviewThumbnails(row) }
+		enableTooltipElements(addedRows.flatMap((row) => [
+			...row.querySelectorAll('[data-bs-toggle="tooltip"]'),
+			...row.querySelectorAll('button[title]'),
+		]))
+		renderedCount += entries.length
+		if ( startIndex + VAULT_FILE_ROW_CHUNK_SIZE < groupData.entries.length ) {
+			const loadingStatus = document.createElement('div')
+			loadingStatus.className = 'small text-body-secondary p-2 vault-file-rows-progress'
+			loadingStatus.textContent = `Loaded ${renderedCount.toLocaleString()} of ${groupData.entries.length.toLocaleString()} stored ZIP details...`
+			body.querySelector('.vault-file-rows-progress')?.remove()
+			body.append(loadingStatus)
+			// Yield between chunks so the renderer can paint the latest progress.
+			// eslint-disable-next-line no-await-in-loop
+			await nextFrame()
+			loadingStatus.remove()
+		}
+	}
+	markVaultGroupRowsLoaded(body)
+	updateVaultSelectionControls()
+	logVaultPerformance(`Vault group expansion took ${(performance.now() - startedAt).toFixed(1)} ms versions=${groupData.entries.length.toString()} rendered=${renderedCount.toString()} chunkSize=${VAULT_FILE_ROW_CHUNK_SIZE.toString()}`)
+}
+
+function markVaultGroupRowsLoaded(body) {
 	body.dataset.loaded = 'true'
 	delete body.dataset.loading
-	enableTooltips(body)
-	updateVaultSelectionControls()
 }
 
 function fillSelect(selectID, values, firstLabel) {
@@ -1394,10 +1882,6 @@ function fillGameVersionSelect() {
 	}
 }
 
-function vaultTagFilterValues() {
-	return uniqueValues(groupEntries(vaultEntries).flatMap((group) => group.customTags))
-}
-
 function vaultCollectionFilterValues() {
 	return uniqueValues([
 		...vaultCollections.map((collection) => collection.name),
@@ -1410,11 +1894,226 @@ function refreshFilterOptions() {
 	fillSelect('vaultAuthorFilter', uniqueValues(vaultEntries.flatMap((entry) => entry.authors ?? [])), 'All authors')
 	fillSelect('vaultBrandFilter', uniqueValues(vaultEntries.flatMap((entry) => entry.itemBrands ?? [])), 'All manufacturers/brands')
 	fillSelect('vaultCategoryFilter', uniqueValues(vaultEntries.flatMap((entry) => entry.itemCategories ?? [])), 'All internal categories')
-	fillSelect('vaultModHubCategoryFilter', uniqueValues(vaultEntries.flatMap((entry) => entry.modHubCategories ?? [])), 'All ModHub categories')
 	fillSelect('vaultCollectionFilter', vaultCollectionFilterValues(), 'All collections')
 	fillGameVersionSelect()
-	fillSelect('vaultTagFilter', vaultTagFilterValues(), 'All custom tags')
 	fillSelect('vaultStoreItemTypeFilter', friendlyStoreItemTypes(vaultEntries.flatMap((entry) => entry.storeItemTypes ?? [])), 'All store-item types')
+	renderVaultTagTree()
+}
+
+function vaultTagFilterKey(type, value) {
+	return `${type}:${encodeURIComponent(value)}`
+}
+
+function newVaultTagTreeNode(type, label, path, key) {
+	return { children : new Map(), groupIDs : new Set(), key, label, path, type }
+}
+
+function buildVaultTagTree() {
+	const roots = new Map()
+	vaultTagNodeIndex = new Map()
+	const customRoot = newVaultTagTreeNode('custom-root', 'My tags', [], 'custom-root')
+	const groups = groupEntries(vaultEntries)
+	for ( const group of groups ) {
+		const groupID = vaultNoteKey(group.modName)
+		for ( const categoryPath of group.modHubCategoryPaths ) {
+			let siblings = roots
+			let path = []
+			for ( const label of categoryPath ) {
+				path = [...path, label]
+				const segmentKey = normalValue(label)
+				let node = siblings.get(segmentKey)
+				if ( node === undefined ) {
+					const key = vaultTagFilterKey('modhub', JSON.stringify(path.map((value) => normalValue(value))))
+					node = newVaultTagTreeNode('modhub', label, path, key)
+					siblings.set(segmentKey, node)
+					vaultTagNodeIndex.set(key, node)
+				}
+				node.groupIDs.add(groupID)
+				siblings = node.children
+			}
+		}
+		for ( const tag of group.customTags ) {
+			const tagKey = normalValue(tag)
+			let node = customRoot.children.get(tagKey)
+			if ( node === undefined ) {
+				const key = vaultTagFilterKey('custom', tagKey)
+				node = newVaultTagTreeNode('custom', tag, [tag], key)
+				customRoot.children.set(tagKey, node)
+				vaultTagNodeIndex.set(key, node)
+			}
+			node.groupIDs.add(groupID)
+			customRoot.groupIDs.add(groupID)
+		}
+	}
+	if ( customRoot.children.size !== 0 ) { roots.set('\uFFFFcustom-tags', customRoot) }
+	return [...roots.values()].toSorted((left, right) => left.label.localeCompare(right.label))
+}
+
+function vaultTagNodeMatchesQuery(node, query) {
+	if ( query === '' ) { return true }
+	if ( normalValue(node.label).includes(query) ) { return true }
+	return [...node.children.values()].some((child) => vaultTagNodeMatchesQuery(child, query))
+}
+
+function vaultTagHasSelectedDescendant(node) {
+	for ( const child of node.children.values() ) {
+		if ( vaultTagSelections.has(child.key) || vaultTagHasSelectedDescendant(child) ) { return true }
+	}
+	return false
+}
+
+function makeVaultTagTreeRow(node, depth) {
+	const item = document.createElement('li')
+	item.setAttribute('role', 'treeitem')
+	item.setAttribute('aria-level', (depth + 1).toString())
+	const row = document.createElement('div')
+	row.className = 'vault-tag-tree-row'
+	row.classList.toggle('is-selected', vaultTagSelections.has(node.key))
+	const hasSelectedDescendant = vaultTagHasSelectedDescendant(node)
+	if ( node.children.size !== 0 ) {
+		const expand = document.createElement('button')
+		expand.className = 'vault-tag-tree-expand'
+		expand.type = 'button'
+		expand.setAttribute('aria-label', `${vaultExpandedTagNodes.has(node.key) ? 'Collapse' : 'Expand'} ${node.label}`)
+		expand.setAttribute('aria-expanded', vaultExpandedTagNodes.has(node.key).toString())
+		expand.innerHTML = `<i class="bi bi-chevron-${vaultExpandedTagNodes.has(node.key) ? 'down' : 'right'}" aria-hidden="true"></i>`
+		expand.addEventListener('click', () => {
+			if ( vaultExpandedTagNodes.has(node.key) ) { vaultExpandedTagNodes.delete(node.key) }
+			else { vaultExpandedTagNodes.add(node.key) }
+			renderVaultTagTree()
+		})
+		row.appendChild(expand)
+	} else {
+		const spacer = document.createElement('span')
+		spacer.className = 'vault-tag-tree-spacer'
+		row.appendChild(spacer)
+	}
+	const checkbox = document.createElement('input')
+	checkbox.className = 'form-check-input m-0'
+	checkbox.type = 'checkbox'
+	checkbox.id = `vaultTag-${node.key.replaceAll(/[^a-z\d_-]/giu, '_')}`
+	checkbox.checked = vaultTagSelections.has(node.key)
+	checkbox.indeterminate = !checkbox.checked && hasSelectedDescendant
+	checkbox.dataset.tagKey = node.key
+	checkbox.setAttribute('aria-label', `Filter by ${node.path.join(' › ')}${checkbox.indeterminate ? '. A child tag is selected.' : ''}`)
+	row.appendChild(checkbox)
+	const label = document.createElement('label')
+	label.className = 'vault-tag-tree-label'
+	label.htmlFor = checkbox.id
+	label.textContent = node.label
+	row.appendChild(label)
+	const count = document.createElement('span')
+	count.className = 'vault-tag-tree-count'
+	count.textContent = node.groupIDs.size.toLocaleString()
+	row.appendChild(count)
+	item.appendChild(row)
+	const query = normalValue(vaultTagTreeQuery)
+	const shouldExpand = query !== '' || vaultExpandedTagNodes.has(node.key)
+	if ( node.children.size !== 0 && shouldExpand ) {
+		const children = document.createElement('ul')
+		children.className = 'vault-tag-tree-children'
+		children.setAttribute('role', 'group')
+		for ( const child of [...node.children.values()].toSorted((left, right) => left.label.localeCompare(right.label)) ) {
+			if ( vaultTagNodeMatchesQuery(child, query) ) { children.appendChild(makeVaultTagTreeRow(child, depth + 1)) }
+		}
+		item.appendChild(children)
+	}
+	return item
+}
+
+function renderVaultTagSelections() {
+	const list = MA.byId('vaultTagSelectedList')
+	list.replaceChildren()
+	MA.byIdText('vaultTagSelectedHeading', `Selected tags (${vaultTagSelections.size})`)
+	for ( const key of vaultTagSelections ) {
+		const node = vaultTagNodeIndex.get(key)
+		if ( node === undefined ) { continue }
+		const chip = document.createElement('button')
+		chip.className = 'btn btn-sm btn-outline-info rounded-pill'
+		chip.type = 'button'
+		chip.title = `Remove ${node.path.join(' › ')} filter`
+		chip.textContent = `${node.path.join(' › ')}  ×`
+		chip.addEventListener('click', () => {
+			vaultTagSelections.delete(key)
+			renderVaultTagTree()
+			renderFilteredVault()
+		})
+		list.appendChild(chip)
+	}
+}
+
+function renderVaultTagTree(rebuild = false) {
+	const tree = MA.byId('vaultTagTree')
+	if ( tree === null ) { return }
+	if ( rebuild || vaultTagTreeRoots.length === 0 ) { vaultTagTreeRoots = buildVaultTagTree() }
+	for ( const key of vaultTagSelections ) {
+		if ( !vaultTagNodeIndex.has(key) ) { vaultTagSelections.delete(key) }
+	}
+	tree.replaceChildren()
+	const query = normalValue(vaultTagTreeQuery)
+	const list = document.createElement('ul')
+	list.className = 'vault-tag-tree-list'
+	list.setAttribute('role', 'group')
+	for ( const node of vaultTagTreeRoots ) {
+		if ( !vaultTagNodeMatchesQuery(node, query) ) { continue }
+		if ( node.type === 'custom-root' ) {
+			const item = document.createElement('li')
+			item.setAttribute('role', 'treeitem')
+			item.setAttribute('aria-level', '1')
+			const row = document.createElement('div')
+			row.className = 'vault-tag-tree-row'
+			const expand = document.createElement('button')
+			expand.className = 'vault-tag-tree-expand'
+			expand.type = 'button'
+			expand.setAttribute('aria-label', `${vaultExpandedTagNodes.has(node.key) ? 'Collapse' : 'Expand'} ${node.label}`)
+			expand.setAttribute('aria-expanded', vaultExpandedTagNodes.has(node.key).toString())
+			expand.innerHTML = `<i class="bi bi-chevron-${vaultExpandedTagNodes.has(node.key) ? 'down' : 'right'}" aria-hidden="true"></i>`
+			expand.addEventListener('click', () => {
+				if ( vaultExpandedTagNodes.has(node.key) ) { vaultExpandedTagNodes.delete(node.key) }
+				else { vaultExpandedTagNodes.add(node.key) }
+				renderVaultTagTree()
+			})
+			row.appendChild(expand)
+			const heading = document.createElement('span')
+			heading.className = 'vault-tag-tree-label text-body-secondary'
+			heading.textContent = `My tags (${node.children.size.toLocaleString()})`
+			row.appendChild(heading)
+			item.appendChild(row)
+			if ( query !== '' || vaultExpandedTagNodes.has(node.key) ) {
+				const children = document.createElement('ul')
+				children.className = 'vault-tag-tree-children'
+				children.setAttribute('role', 'group')
+				for ( const child of [...node.children.values()].toSorted((left, right) => left.label.localeCompare(right.label)) ) {
+					if ( vaultTagNodeMatchesQuery(child, query) ) { children.appendChild(makeVaultTagTreeRow(child, 1)) }
+				}
+				item.appendChild(children)
+			}
+			list.appendChild(item)
+		} else {
+			list.appendChild(makeVaultTagTreeRow(node, 0))
+		}
+	}
+	if ( list.childElementCount === 0 ) {
+		const empty = document.createElement('div')
+		empty.className = 'small text-body-secondary p-2'
+		empty.textContent = query === '' ? 'No tags found in the Vault.' : 'No tags match this search.'
+		tree.appendChild(empty)
+	} else {
+		tree.appendChild(list)
+	}
+	MA.byId('vaultTagMatchAll').checked = vaultTagMatchMode === 'all'
+	MA.byIdText('vaultTagMatchLabel', `Match ${vaultTagMatchMode} selected tags`)
+	renderVaultTagSelections()
+}
+
+function vaultGroupMatchesTag(group, key) {
+	const node = vaultTagNodeIndex.get(key)
+	if ( node === undefined ) { return false }
+	if ( node.type === 'custom' ) { return group.customTags.some((tag) => normalValue(tag) === normalValue(node.label)) }
+	if ( node.type !== 'modhub' ) { return false }
+	return group.modHubCategoryPaths.some((path) =>
+		path.length >= node.path.length && node.path.every((segment, index) => normalValue(path[index]) === normalValue(segment))
+	)
 }
 
 async function renderCleanupPanel() {
@@ -1540,6 +2239,7 @@ async function renderVaultGroup(group, groupIndex) {
 		gameSummary    : DATA.escapeSpecial(gameText),
 		lastUpdated    : DATA.escapeSpecial(lastUpdatedText),
 		modHubReleased : DATA.escapeSpecial(modHubReleasedText),
+		modHubScreenshots : '',
 		modIcon        : modIconHTML(group.modIcon),
 		modName        : DATA.escapeSpecial(group.modName),
 		storeItemPreviews : storeItemPreviewHTML(group.storeItemPreviews, 6),
@@ -1554,8 +2254,10 @@ async function renderVaultGroup(group, groupIndex) {
 	nodeRoot.dataset.collections = JSON.stringify(group.collections)
 	nodeRoot.dataset.fileName = group.entries[0]?.fileName ?? ''
 	nodeRoot.dataset.hash = group.entries[0]?.hash ?? ''
+	nodeRoot.dataset.hashes = JSON.stringify(group.entries.map((entry) => entry.hash).filter((hash) => typeof hash === 'string' && hash !== ''))
 	nodeRoot.dataset.modName = group.modName
-	nodeRoot.title = 'Right-click for mod actions.'
+	nodeRoot.classList.toggle('vault-group-selected', group.entries.some((entry) => vaultSelectedHashes.has(entry.hash ?? '')))
+	nodeRoot.title = 'Ctrl-click toggles one mod, Shift-click selects a range, Alt-click selects only this mod, double-click shows stored versions, and right-click opens mod actions.'
 	const noteToggle = node.querySelector('.vault-note-toggle')
 	const notePanel = node.querySelector('.vault-note-panel')
 	const noteInput = node.querySelector('.vault-note-input')
@@ -1597,34 +2299,57 @@ function updateVaultDisplayStatus() {
 	MA.byIdText(
 		'vaultStatus',
 		hasHiddenGroups ?
-			`${visibleGroups.length} of ${vaultFilteredGroups.length} matching mod${vaultFilteredGroups.length === 1 ? '' : 's'} shown, containing ${shownFileCount} of ${totalFileCount} stored ZIP file${totalFileCount === 1 ? '' : 's'}.` :
-			`${vaultFilteredGroups.length} mod${vaultFilteredGroups.length === 1 ? '' : 's'} shown, containing ${shownFileCount} stored ZIP file${shownFileCount === 1 ? '' : 's'}.`
+			`Showing the first ${visibleGroups.length.toLocaleString()} of ${vaultFilteredGroups.length.toLocaleString()} matching Vault mod group${vaultFilteredGroups.length === 1 ? '' : 's'}. These visible groups contain ${shownFileCount.toLocaleString()} of ${totalFileCount.toLocaleString()} stored ZIP file${totalFileCount === 1 ? '' : 's'}; use Show more to display the next batch.` :
+			`Showing all ${vaultFilteredGroups.length.toLocaleString()} matching Vault mod group${vaultFilteredGroups.length === 1 ? '' : 's'}. These groups contain ${shownFileCount.toLocaleString()} stored ZIP file${shownFileCount === 1 ? '' : 's'}.`
 	)
 	MA.byId('vaultShowMoreWrap').classList.toggle('d-none', !hasHiddenGroups)
 	MA.byId('vaultShowMore').disabled = !hasHiddenGroups
-	MA.byIdText('vaultShowMoreStatus', hasHiddenGroups ? `${hiddenGroupCount} matching mod${hiddenGroupCount === 1 ? '' : 's'} not displayed yet.` : '')
+	MA.byIdText('vaultShowMoreStatus', hasHiddenGroups ? `${hiddenGroupCount.toLocaleString()} matching Vault mod group${hiddenGroupCount === 1 ? '' : 's'} not displayed yet.` : '')
 }
 
 async function appendVaultGroups(startIndex, endIndex, expectedRenderSequence = null) {
+	/* eslint-disable no-await-in-loop -- Chunked rendering intentionally yields between batches to reduce visible scroll hitches. */
+	const startedAt = performance.now()
 	const groups = vaultFilteredGroups.slice(startIndex, endIndex)
-	const nodes = await Promise.all(groups.map((group, offset) => renderVaultGroup(group, startIndex + offset)))
-	if ( expectedRenderSequence !== null && expectedRenderSequence !== vaultRenderSequence ) { return false }
 	const list = MA.byId('vaultList')
+	const chunkSize = startIndex === 0 ? Math.max(groups.length, 1) : VAULT_APPEND_CHUNK_SIZE
+	let appendedCount = 0
 	const tooltipElements = []
-	for ( const node of nodes ) {
-		tooltipElements.push(...node.querySelectorAll('[data-bs-toggle="tooltip"]'))
-		list.appendChild(node)
+	for ( let chunkStart = 0; chunkStart < groups.length; chunkStart += chunkSize ) {
+		if ( expectedRenderSequence !== null && expectedRenderSequence !== vaultRenderSequence ) { return false }
+		const chunk = groups.slice(chunkStart, chunkStart + chunkSize)
+		const nodes = await Promise.all(chunk.map((group, offset) => renderVaultGroup(group, startIndex + chunkStart + offset)))
+		if ( expectedRenderSequence !== null && expectedRenderSequence !== vaultRenderSequence ) { return false }
+		const fragment = document.createDocumentFragment()
+		for ( const node of nodes ) {
+			tooltipElements.push(
+				...node.querySelectorAll('[data-bs-toggle="tooltip"]'),
+				...node.querySelectorAll('button[title]')
+			)
+			observeVaultPreviewThumbnails(node)
+			fragment.appendChild(node)
+			appendedCount++
+		}
+		list.appendChild(fragment)
+		if ( chunkStart + chunkSize < groups.length ) { await nextTask() }
 	}
 	enableTooltipElements(tooltipElements)
+	logVaultPerformance(`Vault renderer append groups took ${(performance.now() - startedAt).toFixed(1)} ms groups=${appendedCount.toString()} chunks=${Math.ceil(groups.length / chunkSize).toString()} chunkSize=${chunkSize.toString()} start=${startIndex.toString()} end=${endIndex.toString()} rows=${list.querySelectorAll('.vault-group-row').length.toString()} images=${list.querySelectorAll('img').length.toString()}`)
+	/* eslint-enable no-await-in-loop */
 	return true
 }
 
 async function renderVault(groups, { keepVisibleLimit = false } = {}) {
+	const startedAt = performance.now()
 	const renderSequence = ++vaultRenderSequence
 	vaultFilteredGroups = groups
 	if ( !keepVisibleLimit ) { vaultVisibleGroupLimit = VAULT_RENDER_BATCH_SIZE }
 
 	MA.byId('vaultList').innerHTML = ''
+	vaultPreviewObserver?.disconnect()
+	vaultPreviewObserver = null
+	vaultPreviewGalleries = new Map()
+	vaultPreviewGallerySequence = 0
 	vaultGroupRows = new Map()
 	MA.byId('vaultShowMoreWrap').classList.add('d-none')
 	MA.byId('vaultShowMore').disabled = true
@@ -1638,19 +2363,21 @@ async function renderVault(groups, { keepVisibleLimit = false } = {}) {
 	if ( !appended ) { return }
 	updateVaultDisplayStatus()
 	updateVaultSelectionControls()
+	logVaultPerformance(`Vault renderer render took ${(performance.now() - startedAt).toFixed(1)} ms groups=${groups.length.toString()} visible=${displayedVaultGroups().length.toString()} rows=${MA.byId('vaultList').querySelectorAll('.vault-group-row').length.toString()}`)
 }
 
-async function loadVault() {
+async function loadVault(force = false) {
 	beginVaultBusy('Loading vault...', null)
 	try {
 		const [vault, collections] = await Promise.all([
-			window.vault_IPC.all({ gameVersion : requestedVaultGameVersion() }),
+			window.vault_IPC.all({ force, gameVersion : requestedVaultGameVersion() }),
 			window.vault_IPC.collections(),
 		])
 		vaultCollections = collections
 		await updateVaultSummary(vault)
 		refreshFilterOptions()
 		await renderFilteredVault()
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(undefined) }
 	} finally {
 		endVaultBusy()
 	}
@@ -1659,6 +2386,12 @@ async function loadVault() {
 async function loadVaultPreservingView() {
 	const viewState = captureVaultViewState()
 	await loadVault()
+	restoreVaultViewState(viewState)
+}
+
+async function forceRefreshVault() {
+	const viewState = captureVaultViewState()
+	await loadVault(true)
 	restoreVaultViewState(viewState)
 }
 
@@ -1675,8 +2408,74 @@ async function openVaultFolder() {
 	}
 }
 
+async function exportVaultRecoveryManifest() {
+	const button = MA.byId('vaultRecoveryManifest')
+	const originalText = button.textContent
+	const dialogStatus = MA.byId('vaultImportStatus')
+	const setStatus = (message) => {
+		MA.byIdText('vaultStatus', message)
+		if ( dialogStatus !== null ) { dialogStatus.textContent = message }
+	}
+	setButtonState(button, true, 'Exporting Mod Manifest...')
+	setStatus('Choose where to export the Mod Manifest...')
+	beginVaultBusy('Exporting Mod Manifest...', null)
+	try {
+		const result = await window.vault_IPC.exportRecoveryManifest()
+		if ( result === null || result.cancelled === true ) {
+			setStatus('Mod Manifest export cancelled.')
+			return
+		}
+		if ( result.ok === false ) {
+			setStatus(`Mod Manifest export failed: ${result.error ?? 'Unknown error'}`)
+			return
+		}
+		const coverage = result.sourceCoverage ?? {}
+		const withoutSource = Number.isFinite(coverage.withoutSource) ? coverage.withoutSource : 0
+		const missingText = withoutSource === 0 ? '' : ` ${withoutSource} mod${withoutSource === 1 ? '' : 's'} do not have a known redownload URL yet.`
+		setStatus(`Exported Mod Manifest for ${result.modCount} Vault mod${result.modCount === 1 ? '' : 's'}: ${result.filePath}.${missingText}`)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
+	} catch (err) {
+		setStatus(`Mod Manifest export failed: ${err.message}`)
+	} finally {
+		endVaultBusy()
+		setButtonState(button, false, originalText)
+	}
+}
+
+async function backupVaultUnsupportedSourceZIPs() {
+	const button = MA.byId('vaultZipBackup')
+	const originalText = button.textContent
+	const setStatus = (message) => {
+		MA.byIdText('vaultStatus', message)
+		MA.byIdText('vaultImportStatus', message)
+	}
+	setButtonState(button, true, 'Preparing backup...')
+	setStatus('Choose where to save the Vault ZIP backup...')
+	beginVaultBusy('Choose a backup folder...', null)
+	try {
+		const result = await window.vault_IPC.backupWithoutAutomaticSource()
+		if ( result === null || result.cancelled === true ) {
+			setStatus('Vault ZIP backup cancelled. No backup files were changed.')
+			return
+		}
+		if ( result.ok === false ) {
+			setStatus(`Vault ZIP backup failed: ${result.error ?? 'Unknown error'}`)
+			return
+		}
+		const sizeText = await DATA.bytesToHR(result.totalBytes ?? 0)
+		const errorText = result.errors?.length > 0 ? ` ${result.errors.length} item${result.errors.length === 1 ? '' : 's'} could not be backed up; the first issue: ${result.errors[0].fileName} — ${result.errors[0].reason}` : ''
+		setStatus(`Vault ZIP backup ${result.ok ? 'completed' : 'finished with errors'}: ${result.copied} copied, ${result.alreadyPresent} already verified, ${result.errors?.length ?? 0} skipped or failed. ${result.totalFiles} unsupported-source ZIPs checked (${sizeText}). Backup folder: ${result.backupFolder}.${errorText}`)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
+	} catch (err) {
+		setStatus(`Vault ZIP backup failed: ${err.message}`)
+	} finally {
+		endVaultBusy()
+		setButtonState(button, false, originalText)
+	}
+}
+
 async function moveVaultFolder() {
-	const confirmed = MA.confirm([
+	const confirmed = await vaultConfirm([
 		'Choose a new folder for the Mod Vault.',
 		'',
 		'The app will copy the managed Vault ZIPs to that folder, update stored Vault paths, and switch to the new folder only after the copy succeeds.',
@@ -1684,7 +2483,7 @@ async function moveVaultFolder() {
 		'If a previous move was interrupted, you can choose that partial Vault folder again and existing matching files will be skipped.',
 		'',
 		'Continue?',
-	].join('\n'))
+	].join('\n'), { okText : 'Continue', title : 'Move Mod Vault' })
 	if ( !confirmed ) {
 		MA.byIdText('vaultStatus', 'Vault move cancelled. Nothing was changed.')
 		return
@@ -1695,7 +2494,7 @@ async function moveVaultFolder() {
 	setButtonState(button, true, 'Moving...')
 	setVaultInteractionLocked(true)
 	MA.byIdText('vaultStatus', 'Choose a folder for the Vault move...')
-	beginVaultBusy('Moving Vault...', null)
+	beginVaultBusy('Waiting for Vault folder selection...', null, { title : 'Moving Mod Vault' })
 	try {
 		const result = await window.vault_IPC.moveFolder()
 		if ( result.cancelled ) {
@@ -1718,6 +2517,7 @@ async function moveVaultFolder() {
 			'vaultStatus',
 			`Vault moved to ${result.folder}. Updated ${result.updatedRecords} record path${result.updatedRecords === 1 ? '' : 's'} and ${result.updatedHistoryPaths} history path${result.updatedHistoryPaths === 1 ? '' : 's'}.${copyText}${oldFolderText}`
 		)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		MA.byIdText('vaultStatus', `Vault move failed: ${err.message}`)
 	} finally {
@@ -1728,24 +2528,24 @@ async function moveVaultFolder() {
 }
 
 async function wipeVaultForTesting() {
-	const confirmed = MA.confirm([
+	const confirmed = await vaultConfirm([
 		'Wipe the Mod Vault for testing?',
 		'',
 		'This deletes all managed Vault ZIP copies, Vault records, notes, custom tags, ModHub metadata, and cached update-check data.',
 		'',
 		'Your configured Vault folder location and monitored collections will not be removed.',
-	].join('\n'))
+	].join('\n'), { okClass : 'btn-danger', okText : 'Continue', title : 'Wipe Mod Vault' })
 	if ( !confirmed ) {
 		MA.byIdText('vaultStatus', 'Vault wipe cancelled. Nothing was changed.')
 		return
 	}
 
-	const finalConfirmed = MA.confirm([
+	const finalConfirmed = await vaultConfirm([
 		'Final confirmation.',
 		'',
 		'Click OK to wipe the Vault now.',
 		'Click Cancel to leave every Vault file and record untouched.',
-	].join('\n'))
+	].join('\n'), { okClass : 'btn-danger', okText : 'Wipe Vault', title : 'Final confirmation' })
 	if ( !finalConfirmed ) {
 		MA.byIdText('vaultStatus', 'Vault wipe cancelled. Nothing was changed.')
 		return
@@ -1766,6 +2566,7 @@ async function wipeVaultForTesting() {
 		vaultSelectedHashes.clear()
 		await loadVault()
 		MA.byIdText('vaultStatus', `Vault wiped for testing. Removed ${result.records} Vault record${result.records === 1 ? '' : 's'} and cleared managed Vault files from ${result.filesFolder}.`)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		MA.byIdText('vaultStatus', `Vault wipe failed: ${err.message}`)
 	} finally {
@@ -1776,6 +2577,7 @@ async function wipeVaultForTesting() {
 }
 
 async function openVaultDetail(event) {
+	markVaultUserActivity('vault-context-detail')
 	event.preventDefault()
 	const interactiveTarget = event.target.closest('a, button, input, select, textarea, .vault-technical-details')
 	const row = event.target.closest('.vault-file-row, .vault-group-row')
@@ -1998,7 +2800,7 @@ async function saveVaultTags(button, shouldClear = false) {
 		status.textContent = savedTags.length === 0 ? 'Tags cleared.' : 'Tags saved.'
 		MA.byIdText('vaultStatus', savedTags.length === 0 ? `Cleared custom tags for ${modName}.` : `Saved custom tags for ${modName}.`)
 		refreshFilterOptions()
-		if ( MA.byId('vaultTextFilter').value.trim() !== '' || MA.byId('vaultTagFilter').value !== '' ) {
+		if ( MA.byId('vaultTextFilter').value.trim() !== '' || vaultTagSelections.size !== 0 ) {
 			await renderFilteredVault({ keepVisibleLimit : true })
 		}
 	} catch (err) {
@@ -2044,20 +2846,29 @@ function copyPreviewStatusText(preview) {
 	return `Review before copying: ${warnings.join(' | ')}`
 }
 
-async function confirmVaultCopyPreview(collectionKey, hashes) {
-	const preview = await window.vault_IPC.copyPreview({ collectionKey, hashes })
+function bulkCopyErrorSummary(errors) {
+	if ( errors.length === 0 ) { return '' }
+	const visibleErrors = errors.slice(0, 5).map((item) => `Failed: ${item.label} - ${item.error}`)
+	const extraText = errors.length > visibleErrors.length ? `\n...and ${errors.length - visibleErrors.length} more failure${errors.length - visibleErrors.length === 1 ? '' : 's'}.` : ''
+	return `\n${visibleErrors.join('\n')}${extraText}`
+}
+
+async function confirmVaultCopyPreview(collectionKey, hashes, options = {}) {
+	const startedAt = performance.now()
+	const preview = await window.vault_IPC.copyPreview({ collectionKey, hashes, ...options })
+	logVaultPerformance(`Vault copy preview renderer took ${(performance.now() - startedAt).toFixed(1)} ms items=${hashes.length.toString()}`)
 	if ( preview.ok === false ) { return { confirmed : false, preview } }
 
 	const warnings = copyPreviewWarningLines(preview)
 	if ( warnings.length === 0 ) { return { confirmed : true, preview } }
 
-	const confirmed = MA.confirm([
+	const confirmed = await vaultConfirm([
 		`Before copying to ${preview.collectionName ?? 'the selected collection'}:`,
 		'',
 		...warnings,
 		'',
 		'Continue with the copy?',
-	].join('\n'))
+	].join('\n'), { okText : 'Continue', title : 'Copy from Vault' })
 
 	return { confirmed, preview }
 }
@@ -2077,7 +2888,7 @@ async function copyVaultEntry(button) {
 
 	const originalText = button.textContent
 	setButtonState(button, true, 'Checking...')
-	beginVaultBusy('Checking copy...', null)
+	beginVaultBusy('Checking copy...', null, { title : 'Copying from Mod Vault' })
 	if ( rowStatus !== null ) { rowStatus.textContent = 'Checking this copy first...' }
 	const hash = button.dataset.hash
 
@@ -2100,7 +2911,7 @@ async function copyVaultEntry(button) {
 		const shouldOverwrite = (preview.items ?? []).some((item) => item.hash === hash && item.targetExists === true)
 		let result = await window.vault_IPC.copyToCollection({ collectionKey, hash, overwrite : shouldOverwrite })
 		if ( result.needsOverwrite ) {
-			const overwriteConfirmed = MA.confirm(`${result.fileName} already exists in ${result.collectionName}. Replace it and save a backup first?`)
+			const overwriteConfirmed = await vaultConfirm(`${result.fileName} already exists in ${result.collectionName}. Replace it and save a backup first?`, { okClass : 'btn-warning', okText : 'Replace', title : 'Replace collection copy' })
 			if ( !overwriteConfirmed ) {
 				const message = 'Copy cancelled. Nothing was changed.'
 				MA.byIdText('vaultStatus', message)
@@ -2125,6 +2936,7 @@ async function copyVaultEntry(button) {
 			rowStatus.classList.add('text-success')
 			rowStatus.textContent = message
 		}
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		const message = `Vault copy failed: ${err.message}`
 		MA.byIdText('vaultStatus', message)
@@ -2133,16 +2945,6 @@ async function copyVaultEntry(button) {
 		endVaultBusy()
 		setButtonState(button, false, originalText)
 	}
-}
-
-async function copyVaultHashToCollection(hash, collectionKey, overwrite = false) {
-	let result = await window.vault_IPC.copyToCollection({ collectionKey, hash, overwrite })
-	if ( result.needsOverwrite && !overwrite ) {
-		const confirmed = MA.confirm(`${result.fileName} already exists in ${result.collectionName}. Replace it and save a backup first?`)
-		if ( !confirmed ) { return { cancelled : true, result } }
-		result = await window.vault_IPC.copyToCollection({ collectionKey, hash, overwrite : true })
-	}
-	return { cancelled : false, result }
 }
 
 async function setVaultKeepPinned(button) {
@@ -2174,6 +2976,7 @@ async function setVaultKeepPinned(button) {
 		restoreVaultViewState(viewState)
 		const entryName = result.entry?.fileName ?? vaultEntries[entryIndex]?.fileName ?? 'Vault ZIP'
 		MA.byIdText('vaultStatus', keepPinned ? `${entryName} is now kept and protected from cleanup.` : `${entryName} is no longer manually kept.`)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		MA.byIdText('vaultStatus', `Vault keep action failed: ${err.message}`)
 	} finally {
@@ -2223,6 +3026,7 @@ async function deleteVaultEntry(button) {
 		vaultSelectedHashes.delete(hash)
 		await loadVaultPreservingView()
 		MA.byIdText('vaultStatus', `Deleted ${deletedEntry.fileName} from the Vault and recovered ${await DATA.bytesToHR(deletedEntry.size ?? 0)}.`)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		MA.byIdText('vaultStatus', `Vault deletion failed: ${err.message}`)
 	} finally {
@@ -2234,6 +3038,7 @@ async function deleteVaultEntry(button) {
 
 // eslint-disable-next-line complexity
 async function copySelectedVaultEntries() {
+	const bulkStartedAt = performance.now()
 	const button = MA.byId('vaultBulkCopyButton')
 	const select = MA.byId('vaultBulkCopyTarget')
 	const status = MA.byId('vaultBulkCopyStatus')
@@ -2252,17 +3057,18 @@ async function copySelectedVaultEntries() {
 
 	const originalText = button.textContent
 	setButtonState(button, true, 'Checking selected...')
-	beginVaultBusy(`Checking ${hashes.length} selected...`, null)
+	beginVaultBusy(`Checking ${hashes.length} selected...`, null, { title : 'Copying from Mod Vault' })
 	status.classList.remove('text-success', 'text-danger')
 	status.textContent = `Checking ${hashes.length} selected Vault ZIP${hashes.length === 1 ? '' : 's'} before copying...`
 	let copied = 0
 	let replaced = 0
-	let skipped = 0
+	const skipped = 0
 	let processed = 0
 	const errors = []
+	const selectedEntries = new Map(vaultEntries.map((entry) => [entry.hash, entry]))
 
 	try {
-		const { confirmed, preview } = await confirmVaultCopyPreview(collectionKey, hashes)
+		const { confirmed, preview } = await confirmVaultCopyPreview(collectionKey, hashes, { includeDependencies : false })
 		const previewText = copyPreviewStatusText(preview)
 		status.textContent = previewText
 		if ( preview.ok === false ) {
@@ -2279,40 +3085,60 @@ async function copySelectedVaultEntries() {
 
 		setButtonState(button, true, 'Copying selected...')
 		status.textContent = `Copying ${hashes.length} selected Vault ZIP${hashes.length === 1 ? '' : 's'}...`
-		setVaultBusy(`0 / ${hashes.length}`, 0)
+		setVaultBusy(`0 / ${hashes.length}`, 0, { title : 'Copying from Mod Vault' })
 		const overwriteHashes = new Set((preview.items ?? []).filter((item) => item.targetExists === true).map((item) => item.hash))
-		for ( const hash of hashes ) {
-			// eslint-disable-next-line no-await-in-loop -- Copies are kept one-at-a-time so each file operation can safely finish before the next starts.
-			const { cancelled, result } = await copyVaultHashToCollection(hash, collectionKey, overwriteHashes.has(hash))
-			processed++
-			setVaultBusy(`${processed} / ${hashes.length}`, (processed / hashes.length) * 100)
-			if ( cancelled ) {
-				skipped++
-				continue
-			}
+		const batchResult = await window.vault_IPC.copyBatchToCollection({
+			collectionKey,
+			hashes,
+			overwriteHashes : [...overwriteHashes],
+		})
+		processed = hashes.length
+		setVaultBusy(`${processed} / ${hashes.length}`, 100, { title : 'Copying from Mod Vault' })
+		if ( batchResult.ok === false && !Array.isArray(batchResult.results) ) {
+			errors.push({
+				error : batchResult.error ?? 'Unknown error',
+				hash  : '',
+				label : 'Bulk copy',
+			})
+		}
+		for ( const result of batchResult.results ?? [] ) {
+			const label = vaultCopyEntryLabel(selectedEntries.get(result.hash), result.hash)
 			if ( !result.ok ) {
-				errors.push(result.error ?? 'Unknown error')
+				errors.push({
+					error : result.error ?? 'Unknown error',
+					hash  : result.hash,
+					label : result.fileName ?? label,
+				})
 				continue
 			}
 			copied++
 			if ( result.replacedExisting ) { replaced++ }
 		}
-
+		if ( batchResult.scanResult?.ok === false ) {
+			errors.push({
+				error : batchResult.scanResult.error ?? 'Deferred folder scan could not be started.',
+				hash  : '',
+				label : 'Deferred folder scan',
+			})
+		}
 		await loadVaultPreservingView()
 		status.classList.toggle('text-danger', errors.length !== 0)
 		status.classList.toggle('text-success', copied !== 0 && errors.length === 0)
 		const replacedText = replaced === 0 ? '' : ` ${replaced} existing copy${replaced === 1 ? ' was' : 'ies were'} backed up first.`
 		const skippedText = skipped === 0 ? '' : ` ${skipped} copy action${skipped === 1 ? '' : 's'} skipped.`
 		const errorText = errors.length === 0 ? '' : ` ${errors.length} copy action${errors.length === 1 ? '' : 's'} failed.`
-		const message = `Copied ${copied} selected Vault ZIP${copied === 1 ? '' : 's'}.${replacedText}${skippedText}${errorText}`
+		const message = `Copied ${copied} selected Vault ZIP${copied === 1 ? '' : 's'}.${replacedText}${skippedText}${errorText}${bulkCopyErrorSummary(errors)}`
 		MA.byIdText('vaultStatus', message)
 		status.textContent = message
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play({ errors }) }
 	} catch (err) {
 		const message = `Vault bulk copy failed: ${err.message}`
 		MA.byIdText('vaultStatus', message)
 		status.classList.add('text-danger')
 		status.textContent = message
 	} finally {
+		const errorLabels = errors.map((item) => item.label).join(',')
+		logVaultPerformance(`Vault bulk copy renderer took ${(performance.now() - bulkStartedAt).toFixed(1)} ms selected=${hashes.length.toString()} copied=${copied.toString()} replaced=${replaced.toString()} skipped=${skipped.toString()} errors=${errors.length.toString()} errorFiles=${JSON.stringify(errorLabels)}`)
 		endVaultBusy()
 		setButtonState(button, false, originalText)
 		updateVaultSelectionControls()
@@ -2328,10 +3154,17 @@ function setShownVaultSelection(shouldSelect) {
 			vaultSelectedHashes.delete(hash)
 		}
 	}
-	for ( const checkbox of MA.byId('vaultList').querySelectorAll('.vault-copy-check') ) {
-		checkbox.checked = vaultSelectedHashes.has(checkbox.value)
-	}
+	vaultSelectionAnchorHash = shouldSelect ? (shownHashes.at(-1) ?? vaultSelectionAnchorHash) : ''
+	syncVaultSelectionCheckboxes()
 	updateVaultSelectionControls()
+}
+
+function clearVaultSelection() {
+	vaultSelectedHashes.clear()
+	vaultSelectionAnchorHash = ''
+	syncVaultSelectionCheckboxes()
+	updateVaultSelectionControls()
+	MA.byIdText('vaultStatus', 'Cleared the Vault ZIP selection.')
 }
 
 async function importCollections() {
@@ -2344,9 +3177,10 @@ async function importCollections() {
 	try {
 		const result = await window.vault_IPC.importCollections()
 		vaultCollections = await window.vault_IPC.collections()
-		await loadVault()
+		await forceRefreshVault()
 		const errorText = result.errors.length === 0 ? '' : ` ${result.errors.length} item${result.errors.length === 1 ? '' : 's'} could not be added.`
 		MA.byIdText('vaultStatus', `Scanned ${result.scanned} collection mod${result.scanned === 1 ? '' : 's'} and updated ${result.imported} vault record${result.imported === 1 ? '' : 's'}.${errorText}`)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		MA.byIdText('vaultStatus', `Vault scan failed: ${err.message}`)
 	} finally {
@@ -2362,13 +3196,15 @@ async function refreshModHubCategories() {
 	const originalText = button.textContent
 	button.textContent = 'Refreshing ModHub...'
 	MA.byIdText('vaultStatus', 'Reading ModHub category and version data for vaulted mods. This may take a little while...')
-	beginVaultBusy('Refreshing ModHub information...', null)
+	beginVaultBusy('Refreshing ModHub information...', null, { cancellable : true })
 	try {
 		const result = await window.vault_IPC.refreshModHub()
 		await loadVault()
 		const errorText = result.errors.length === 0 ? '' : ` ${result.errors.length} ModHub page${result.errors.length === 1 ? '' : 's'} could not be read.`
 		const emptyText = result.scanned === 0 ? ' No ModHub IDs were found in the vault yet; scan collections into the vault first, then refresh ModHub information.' : ''
-		MA.byIdText('vaultStatus', `Checked ${result.scanned} ModHub-linked vault record${result.scanned === 1 ? '' : 's'} and refreshed ${result.refreshed} ModHub record${result.refreshed === 1 ? '' : 's'}.${errorText}${emptyText}`)
+		const cancelledText = result.cancelled === true ? ` Refresh cancelled after ${result.scanned} of ${result.total} ModHub listings; results already received were saved.` : ''
+		MA.byIdText('vaultStatus', `Checked ${result.scanned} ModHub-linked record${result.scanned === 1 ? '' : 's'} and refreshed ${result.refreshed} ModHub record${result.refreshed === 1 ? '' : 's'}.${cancelledText}${errorText}${emptyText}`)
+		if ( vaultBusyDepth === 1 && result.cancelled !== true ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		MA.byIdText('vaultStatus', `ModHub information refresh failed: ${err.message}`)
 	} finally {
@@ -2391,7 +3227,7 @@ async function deleteSelectedUnusedVaultFiles() {
 	}
 	const selectedSize = selectedEntries.reduce((sum, entry) => sum + (entry.size ?? 0), 0)
 	const selectedSizeText = await DATA.bytesToHR(selectedSize)
-	const confirmed = MA.confirm(`Delete ${selectedHashes.length} unused Vault ZIP${selectedHashes.length === 1 ? '' : 's'} and recover ${selectedSizeText}?\n\nRollback/history ZIPs are protected and will not be deleted.`)
+	const confirmed = await vaultConfirm(`Delete ${selectedHashes.length} unused Vault ZIP${selectedHashes.length === 1 ? '' : 's'} and recover ${selectedSizeText}?\n\nRollback/history ZIPs are protected and will not be deleted.`, { okClass : 'btn-danger', okText : 'Delete', title : 'Delete unused Vault ZIPs' })
 	if ( !confirmed ) {
 		MA.byIdText('vaultStatus', 'Vault cleanup cancelled. Nothing was deleted.')
 		return
@@ -2414,6 +3250,7 @@ async function deleteSelectedUnusedVaultFiles() {
 		const skippedText = result.skipped?.length > 0 ? ` ${result.skipped.length} item${result.skipped.length === 1 ? '' : 's'} were skipped because they are no longer eligible.` : ''
 		const errorText = result.errors?.length > 0 ? ` ${result.errors.length} item${result.errors.length === 1 ? '' : 's'} could not be deleted.` : ''
 		MA.byIdText('vaultStatus', `Deleted ${result.deleted.length} unused Vault ZIP${result.deleted.length === 1 ? '' : 's'} and recovered ${recoveredText}.${skippedText}${errorText}`)
+		if ( vaultBusyDepth === 1 ) { window.taskCompletion.play(result) }
 	} catch (err) {
 		MA.byIdText('vaultStatus', `Vault cleanup failed: ${err.message}`)
 	} finally {
@@ -2424,16 +3261,44 @@ async function deleteSelectedUnusedVaultFiles() {
 }
 
 function updateVaultBackToTopVisibility() {
-	MA.byId('vaultBackToTop').classList.toggle('d-none', window.scrollY < 600)
+	MA.byId('vaultBackToTop').classList.toggle('d-none', MA.byId('vaultList').scrollTop < 600)
+}
+
+function logVaultScrollFrameDelay() {
+	const list = MA.byId('vaultList')
+	if ( list === null || vaultScrollFramePending ) { return }
+
+	markVaultUserActivity('vault-scroll')
+	vaultScrollFramePending = true
+	const startedAt = performance.now()
+	requestAnimationFrame(() => {
+		vaultScrollFramePending = false
+		const gap = performance.now() - startedAt
+		const now = performance.now()
+		if ( gap < VAULT_SCROLL_FRAME_WARN_MS || now - vaultLastScrollFrameLog < 2000 ) { return }
+		vaultLastScrollFrameLog = now
+		logVaultPerformance(`Vault renderer frame delay ${gap.toFixed(1)} ms scrollTop=${list.scrollTop.toFixed(0)} rows=${list.querySelectorAll('.vault-group-row').length.toString()} images=${list.querySelectorAll('img').length.toString()}`)
+	})
 }
 
 function scrollVaultToTop() {
-	window.scrollTo({ behavior : 'smooth', top : 0 })
+	MA.byId('vaultList').scrollTo({ behavior : 'smooth', top : 0 })
+}
+
+function scrollVaultListWithControlWheel(event) {
+	if ( event.ctrlKey !== true && event.shiftKey !== true ) { return }
+	event.preventDefault()
+	const list = MA.byId('vaultList')
+	const deltaScale = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : (event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? list.clientHeight : 1)
+	const deltaY = event.shiftKey && !event.ctrlKey && event.deltaY === 0 ? event.deltaX : event.deltaY
+	list.scrollTop += deltaY * deltaScale
 }
 
 window.addEventListener('DOMContentLoaded', () => {
+	window.vault_IPC.receive('vault:closeBlocked', showVaultCloseBlocked)
 	window.vault_IPC.receive('vault:contextResult', handleVaultContextResult)
 	window.vault_IPC.receive('vault:progress', handleVaultProgress)
+	window.vault_IPC.receive('vault:refresh', () => { forceRefreshVault() })
 	const previewDialog = MA.byId('vaultPreviewDialog')
 	MA.byId('vaultPreviewClose').addEventListener('click', () => { previewDialog.close() })
 	MA.byId('vaultPreviewPrevious').addEventListener('click', () => {
@@ -2451,14 +3316,21 @@ window.addEventListener('DOMContentLoaded', () => {
 	previewDialog.addEventListener('click', (event) => {
 		if ( event.target === previewDialog ) { previewDialog.close() }
 	})
-	bindCollapseToggle('vaultSearchPanel', 'vaultSearchToggle', 'vaultTextFilter')
 	bindCollapseToggle('vaultAdvancedFilters', 'vaultAdvancedToggle')
 	bindCollapseToggle('vaultHealthPanel', 'vaultHealthToggle')
-	bindCollapseToggle('vaultCleanupPanel', 'vaultCleanupToggle')
+	bindOffcanvasToggle('vaultCleanupPanel', 'vaultCleanupToggle')
 	enableTooltips(document)
 	MA.byId('vaultList').addEventListener('contextmenu', openVaultDetail)
+	MA.byId('vaultList').addEventListener('wheel', scrollVaultListWithControlWheel, { passive : false })
 	MA.byId('vaultList').addEventListener('show.bs.collapse', (event) => {
 		if ( event.target.classList.contains('vault-group-body') ) { ensureVaultGroupRows(event.target) }
+	})
+	MA.byId('vaultList').addEventListener('dblclick', (event) => {
+		if ( isVaultRowActionTarget(event.target) ) { return }
+		const row = event.target.closest('.vault-group-row')
+		if ( row === null ) { return }
+		event.preventDefault()
+		toggleVaultGroupVersions(row)
 	})
 	MA.byId('vaultList').addEventListener('click', (event) => {
 		if ( openVaultPreview(event) ) { return }
@@ -2489,6 +3361,9 @@ window.addEventListener('DOMContentLoaded', () => {
 		if ( saveTagsButton !== null ) { saveVaultTags(saveTagsButton) }
 		const clearTagsButton = event.target.closest('.vault-tags-clear')
 		if ( clearTagsButton !== null ) { saveVaultTags(clearTagsButton, true) }
+		if ( isVaultRowActionTarget(event.target) ) { return }
+		const row = event.target.closest('.vault-group-row')
+		if ( row !== null ) { selectVaultGroupLatest(row, event) }
 	})
 	MA.byId('vaultList').addEventListener('keydown', (event) => {
 		if ( event.key !== 'Enter' ) { return }
@@ -2506,6 +3381,7 @@ window.addEventListener('DOMContentLoaded', () => {
 		} else {
 			vaultSelectedHashes.delete(checkbox.value)
 		}
+		vaultSelectionAnchorHash = checkbox.value
 		updateVaultSelectionControls()
 	})
 	MA.byId('vaultTextFilter').addEventListener('input', scheduleFilteredVaultRender)
@@ -2513,9 +3389,31 @@ window.addEventListener('DOMContentLoaded', () => {
 	MA.byId('vaultTypeFilter').addEventListener('change', () => { renderFilteredVault() })
 	MA.byId('vaultBrandFilter').addEventListener('change', () => { renderFilteredVault() })
 	MA.byId('vaultCategoryFilter').addEventListener('change', () => { renderFilteredVault() })
-	MA.byId('vaultModHubCategoryFilter').addEventListener('change', () => { renderFilteredVault() })
 	MA.byId('vaultCollectionFilter').addEventListener('change', () => { renderFilteredVault() })
-	MA.byId('vaultTagFilter').addEventListener('change', () => { renderFilteredVault() })
+	MA.byId('vaultTagTreeSearch').addEventListener('input', (event) => {
+		vaultTagTreeQuery = event.target.value
+		renderVaultTagTree()
+	})
+	MA.byId('vaultTagTree').addEventListener('change', (event) => {
+		const checkbox = event.target.closest('input[data-tag-key]')
+		if ( checkbox === null ) { return }
+		if ( checkbox.checked ) { vaultTagSelections.add(checkbox.dataset.tagKey) }
+		else { vaultTagSelections.delete(checkbox.dataset.tagKey) }
+		renderVaultTagTree()
+		renderFilteredVault()
+	})
+	MA.byId('vaultTagMatchAll').addEventListener('change', (event) => {
+		vaultTagMatchMode = event.target.checked ? 'all' : 'any'
+		renderVaultTagTree()
+		renderFilteredVault()
+	})
+	MA.byId('vaultTagTreeClear').addEventListener('click', () => {
+		vaultTagSelections.clear()
+		vaultTagTreeQuery = ''
+		MA.byId('vaultTagTreeSearch').value = ''
+		renderVaultTagTree()
+		renderFilteredVault()
+	})
 	MA.byId('vaultGameVersionFilter').addEventListener('change', () => {
 		vaultGameVersionUserSelected = true
 		loadVaultPreservingView()
@@ -2537,11 +3435,45 @@ window.addEventListener('DOMContentLoaded', () => {
 		if ( healthButton !== null ) { setHealthFilter(healthButton.dataset.healthFilter) }
 	})
 	MA.byId('vaultClearQuickFilters').addEventListener('click', () => { clearQuickFilters() })
+	MA.byId('vaultAddedFilterOpen').addEventListener('click', () => {
+		const selected = MA.byId(`vaultAddedFilter${vaultAddedFilter || 'Any'}`)
+		if ( selected !== null ) { selected.checked = true }
+		MA.byId('vaultAddedFilterDialog').showModal()
+	})
+	const applyRecentlyAddedFilter = (value) => {
+		vaultAddedFilter = value
+		updateRecentlyAddedFilterButton()
+		MA.byId('vaultAddedFilterDialog').close()
+		renderFilteredVault()
+	}
+	MA.byId('vaultAddedFilterApply').addEventListener('click', () => {
+		const value = MA.byId('vaultAddedFilterDialog').querySelector('input[name="vaultAddedFilterChoice"]:checked')?.value ?? ''
+		applyRecentlyAddedFilter(value)
+	})
+	MA.byId('vaultAddedFilterClear').addEventListener('click', () => {
+		MA.byId('vaultAddedFilterAny').checked = true
+		applyRecentlyAddedFilter('')
+	})
+	for ( const button of MA.byId('vaultAddedFilterDialog').querySelectorAll('[data-added-filter-cancel]') ) {
+		button.addEventListener('click', () => { MA.byId('vaultAddedFilterDialog').close() })
+	}
 	MA.byId('vaultClearAdvancedFilters').addEventListener('click', () => { clearAdvancedFilters() })
 	MA.byId('vaultClearFilters').addEventListener('click', clearAllFilters)
 	MA.byId('vaultImportCollections').addEventListener('click', importCollections)
 	MA.byId('vaultRefreshModHub').addEventListener('click', refreshModHubCategories)
+	MA.byId('vaultTaskLockCancel').addEventListener('click', () => {
+		if ( vaultRefreshCancelRequested ) { return }
+		vaultRefreshCancelRequested = true
+		const button = MA.byId('vaultTaskLockCancel')
+		button.disabled = true
+		button.textContent = 'Cancelling...'
+		MA.byIdText('vaultTaskLockSubtitle', 'Finishing the current ModHub request and saving results already received...')
+		MA.byIdText('vaultTaskLockETA', 'Waiting for the current ModHub request...')
+		window.vault_IPC.cancelRefreshModHub()
+	})
 	MA.byId('vaultOpenFolder').addEventListener('click', openVaultFolder)
+	MA.byId('vaultRecoveryManifest').addEventListener('click', exportVaultRecoveryManifest)
+	MA.byId('vaultZipBackup').addEventListener('click', backupVaultUnsupportedSourceZIPs)
 	MA.byId('vaultMoveFolder').addEventListener('click', moveVaultFolder)
 	MA.byId('vaultWipeForTesting').addEventListener('click', wipeVaultForTesting)
 	MA.byId('vaultCleanupList').addEventListener('change', (event) => {
@@ -2552,11 +3484,15 @@ window.addEventListener('DOMContentLoaded', () => {
 	MA.byId('vaultBulkCopyTarget').addEventListener('change', updateVaultSelectionControls)
 	MA.byId('vaultBulkCopyButton').addEventListener('click', copySelectedVaultEntries)
 	MA.byId('vaultSelectShown').addEventListener('click', () => { setShownVaultSelection(true) })
-	MA.byId('vaultSelectNone').addEventListener('click', () => { setShownVaultSelection(false) })
+	MA.byId('vaultSelectNone').addEventListener('click', clearVaultSelection)
 	MA.byId('vaultShowMore').addEventListener('click', showMoreVaultGroups)
 	MA.byId('vaultBackToTop').addEventListener('click', scrollVaultToTop)
-	window.addEventListener('scroll', updateVaultBackToTopVisibility, { passive : true })
-	MA.byId('vaultBackToUpdates').addEventListener('click', () => { window.vault_IPC.dispatchModManagement() })
+	MA.byId('vaultList').addEventListener('scroll', () => {
+		updateVaultBackToTopVisibility()
+		logVaultScrollFrameDelay()
+	}, { passive : true })
+	MA.byId('vaultBackToUpdates').addEventListener('click', () => { window.operations.close() })
+	updateRecentlyAddedFilterButton()
 	updateVaultBackToTopVisibility()
 	loadVault()
 })
