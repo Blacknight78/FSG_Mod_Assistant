@@ -61,9 +61,10 @@
       "!screen_shots/**",
       "!**/.vscode/*",
       "!.github/*",
-      "!/dist/*",
+      "!dist/**",
       "!dist-*",
       "!dist-*/**",
+      "!tmp-video-review/**",
       "!/docs/*",
       "!/img_src/*",
       "!/renderer/inc/src/*"

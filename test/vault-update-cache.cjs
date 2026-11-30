@@ -7,12 +7,25 @@ const { AsyncLocalStorage } = require('node:async_hooks')
 const source = fs.readFileSync(path.join(__dirname, '../modAssist_main.js'), 'utf8').replace(/\r/g, '')
 const slice = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)))
 let writes = 0
+let remoteWrites = 0
 let reads = 0
 let failWrite = false
 const disk = { modHub: {}, unrelated: 'keep' }
+const remoteDisk = {}
 const context = {
   performance, AbortController, Date, URL,
   setTimeout, clearTimeout,
+  Store: class {
+    get(key) { reads++; return structuredClone(remoteDisk[key]) }
+    set(key, value) {
+      if (failWrite) throw new Error('simulated disk failure')
+      remoteWrites++
+      remoteDisk[key] = structuredClone(value)
+    }
+  },
+  async loadVaultStartupData() {
+    return { remoteUpdateCache: { migrated: { expiresAt: Date.now() + 1000, result: { ok: true } } } }
+  },
   remoteCheckDiagnostics: new AsyncLocalStorage(),
   serveIPC: {
     storeLibrary: {
@@ -38,6 +51,7 @@ vm.runInContext(slice('function getCachedModHubMetadata(', 'function modHubTextL
 vm.runInContext(slice('async function fetchModHubMetadata(', '// eslint-disable-next-line complexity\nasync function getModHubLatestUpdate(').replace(/\r/g, ''), context)
 
 async function run() {
+  assert.equal((await context.cachedRemoteUpdate('migrated', false, () => assert.fail('expected a legacy cache hit'))).ok, true)
   // Simulate hundreds of completed checks, without serializing the Vault per item.
   vm.runInContext(`for (let i = 0; i < 592; i++) {
     getModHubMetadataSnapshot()[i] = { ok: true, version: '1' };
@@ -48,10 +62,14 @@ async function run() {
   assert.equal(reads, 2)
   context.flushUpdateMetadataCache()
   assert.equal(writes, 1)
+  assert.equal(remoteWrites, 1)
+  assert.equal(Object.keys(remoteDisk.remoteUpdateCache).length, 593)
+  assert.equal(disk.remoteUpdateCache, undefined)
   assert.equal(Object.keys(disk.modHub).length, 592)
   assert.equal(disk.unrelated, 'keep')
   context.flushUpdateMetadataCache()
   assert.equal(writes, 1)
+  assert.equal(remoteWrites, 1)
 
   context.setUpdateRemoteCacheRecord('failure', { ok: false })
   let calls = 0
@@ -79,9 +97,11 @@ async function run() {
   assert.equal(context.getCachedModHubMetadata('0').version, '1')
   failWrite = true
   context.flushUpdateMetadataCache()
+  assert.equal(remoteWrites, 1)
   failWrite = false
   context.flushUpdateMetadataCache()
-  assert.equal(writes, 2)
+  assert.equal(remoteWrites, 2)
+  assert.equal(writes, 1)
   console.log('PASS: batched persistence, unrelated data preservation, failure expiry, legacy failures, body timeout, last-good metadata and disk-write retry')
 }
 run().catch(error => { console.error(error); process.exitCode = 1 })

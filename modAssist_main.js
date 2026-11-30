@@ -179,6 +179,7 @@ const http             = require('node:http')
 const path             = require('node:path')
 const fs               = require('node:fs')
 const fsPromise        = require('node:fs/promises')
+const { Worker }       = require('node:worker_threads')
 const zlib             = require('node:zlib')
 const Store            = require('electron-store')
 const {
@@ -409,8 +410,40 @@ serveIPC.storeSites       = new Store({name : 'mod_source_site', migrations : se
 serveIPC.storeNote        = new Store({name : 'col_notes', clearInvalidConfig : true})
 serveIPC.storeHistory     = new Store({name : 'collection_history', clearInvalidConfig : true})
 serveIPC.storeModHubDownloads = new Store({name : 'modhub_download_reports', clearInvalidConfig : true})
-serveIPC.storeLibrary     = new Store({name : 'mod_library', clearInvalidConfig : true})
 serveIPC.storeDrive       = new Store({name : 'google_drive', clearInvalidConfig : true})
+
+let vaultStore = null
+let vaultStartupData = null
+Object.defineProperty(serveIPC, 'storeLibrary', {
+	get() {
+		if ( vaultStore === null ) {
+			const startedAt = performance.now()
+			vaultStore = new Store({ name : 'mod_library', clearInvalidConfig : true })
+			logPerformanceDuration('Vault store opened on demand', startedAt)
+		}
+		return vaultStore
+	},
+})
+
+function loadVaultStartupData() {
+	if ( vaultStartupData !== null ) { return vaultStartupData }
+	const startedAt = performance.now()
+	vaultStartupData = new Promise((resolve, reject) => {
+		const worker = new Worker(path.join(__dirname, 'lib', 'vaultStartupWorker.js'), {
+			workerData : path.join(app.getPath('userData'), 'mod_library.json'),
+		})
+		worker.once('message', resolve)
+		worker.once('error', reject)
+		worker.once('exit', (code) => { reject(new Error(`Vault startup worker exited without delivering data (code ${code})`)) })
+	}).then((data) => {
+		logPerformanceDuration('Vault startup data read in worker', startedAt)
+		return data
+	}).catch((err) => {
+		serveIPC.log.warning('mod-vault', `Unable to read Vault startup data: ${err.message}`)
+		return { records : [], remoteUpdateCache : {} }
+	})
+	return vaultStartupData
+}
 
 serveIPC.windowLib.loadSettings()
 logPerformanceDuration('Store and settings load', storeLoadStartedAt)
@@ -701,9 +734,11 @@ ipcMain.handle('detail:getMod', async (_, fullUUID) => {
 ipcMain.on('dispatch:detail', (_, thisMod) => { openDetailWindow(thisMod) })
 
 function openDetailWindow(thisMod, focusTarget = 'main') {
+	if ( typeof thisMod !== 'string' || thisMod === '' ) { return }
 	const ver = funcLib.prefs.ver() > 17 ? funcLib.prefs.ver() : 19
 	return serveIPC.windowLib.createNamedMulti(`detail${ver}`, {
 		focusTarget,
+		instanceKey : thisMod,
 		queryString : `mod=${thisMod}`,
 	})
 }
@@ -1581,6 +1616,7 @@ const UPDATE_REMOTE_CACHE_MS = 1000 * 60 * 60 * 24
 const UPDATE_REMOTE_FAILURE_CACHE_MS = 1000 * 60 * 5
 const UPDATE_REMOTE_FETCH_TIMEOUT_MS = 1000 * 12
 const UPDATE_REMOTE_CACHE_STORE_KEY = 'remoteUpdateCache'
+let updateRemoteStore = null
 const updateRemoteCache = new Map()
 const updateRemoteInFlight = new Map()
 let updateRemoteDiskCache = null
@@ -1598,29 +1634,30 @@ function flushUpdateMetadataCache() {
 	clearTimeout(updateRemoteCacheFlushTimer)
 	updateRemoteCacheFlushTimer = null
 	const updates = Object.fromEntries([...pendingModHubMetadata].map(([id, metadata]) => [`modHub.${id}`, metadata]))
-	if ( updateRemoteCacheDirty ) { updates[UPDATE_REMOTE_CACHE_STORE_KEY] = getUpdateRemoteDiskCache() }
-	if ( Object.keys(updates).length === 0 ) { return }
+	if ( Object.keys(updates).length === 0 && !updateRemoteCacheDirty ) { return }
 	const startedAt = performance.now()
 	try {
-		serveIPC.storeLibrary.set(updates)
+		if ( Object.keys(updates).length !== 0 ) { serveIPC.storeLibrary.set(updates) }
 		serveIPC.log.info('performance', `Vault update check cache flush took ${(performance.now() - startedAt).toFixed(1)} ms metadataRecords=${pendingModHubMetadata.size}`)
 		pendingModHubMetadata.clear()
+		if ( updateRemoteCacheDirty ) {
+			getUpdateRemoteStore().set(UPDATE_REMOTE_CACHE_STORE_KEY, updateRemoteDiskCache)
+		}
 		updateRemoteCacheDirty = false
 	} catch (err) {
 		serveIPC.log.warning('mod-vault', `Unable to save update metadata cache: ${err.message}`)
 	}
 }
 
-function getUpdateRemoteDiskCache() {
-	if ( updateRemoteDiskCache !== null ) { return updateRemoteDiskCache }
-	const storedCache = serveIPC.storeLibrary.get(UPDATE_REMOTE_CACHE_STORE_KEY, {})
-	updateRemoteDiskCache = typeof storedCache === 'object' && storedCache !== null && !Array.isArray(storedCache) ? storedCache : {}
-	return updateRemoteDiskCache
+function getUpdateRemoteStore() {
+	updateRemoteStore ??= new Store({ name : 'remote_update_cache', clearInvalidConfig : true })
+	return updateRemoteStore
 }
 
 function scheduleUpdateRemoteCacheFlush(delay = 2000) {
 	clearTimeout(updateRemoteCacheFlushTimer)
 	updateRemoteCacheFlushTimer = setTimeout(() => {
+		if ( exclusiveVaultImport ) { scheduleUpdateRemoteCacheFlush(); return }
 		if ( updateRemoteInFlight.size !== 0 ) { scheduleUpdateRemoteCacheFlush(); return }
 		const idleDelay = mainRendererIdleDelay()
 		if ( idleDelay > 0 ) {
@@ -1637,7 +1674,7 @@ function setUpdateRemoteCacheRecord(key, result) {
 	const checkedAt = Date.now()
 	const record = { checkedAt, expiresAt : checkedAt + (result?.ok === true ? UPDATE_REMOTE_CACHE_MS : UPDATE_REMOTE_FAILURE_CACHE_MS), result }
 	updateRemoteCache.set(key, record)
-	getUpdateRemoteDiskCache()[key] = record
+	updateRemoteDiskCache[key] = record
 	updateRemoteCacheDirty = true
 	scheduleUpdateRemoteCacheFlush()
 }
@@ -1646,7 +1683,7 @@ function getUpdateRemoteCacheRecord(key) {
 	const cachedMemory = updateRemoteCache.get(key)
 	if ( typeof cachedMemory !== 'undefined' ) { return cachedMemory }
 
-	const cachedDisk = getUpdateRemoteDiskCache()[key]
+	const cachedDisk = updateRemoteDiskCache[key]
 	if ( typeof cachedDisk === 'object' && cachedDisk !== null ) {
 		updateRemoteCache.set(key, cachedDisk)
 		return cachedDisk
@@ -1690,6 +1727,15 @@ async function measuredRemoteUpdate(key, force, lookup) {
 }
 
 async function cachedRemoteUpdate(key, force, lookup, diagnostics = null) {
+	if ( updateRemoteDiskCache === null ) {
+		const saved = getUpdateRemoteStore().get(UPDATE_REMOTE_CACHE_STORE_KEY)
+		if ( saved && typeof saved === 'object' && !Array.isArray(saved) ) {
+			updateRemoteDiskCache = saved
+		} else {
+			const data = await loadVaultStartupData()
+			updateRemoteDiskCache ??= data.remoteUpdateCache
+		}
+	}
 	const cached = getUpdateRemoteCacheRecord(key)
 	const failureFresh = cached?.result?.ok === true || (Number.isFinite(cached?.checkedAt) && Date.now() - cached.checkedAt < UPDATE_REMOTE_FAILURE_CACHE_MS)
 	if ( !force && typeof cached !== 'undefined' && cached.expiresAt > Date.now() && failureFresh ) {
@@ -2720,6 +2766,7 @@ function existingModLibraryFolderHasData(folderPath) {
 }
 
 function modLibraryFolder() {
+	if ( directImportVaultRoot !== null ) { return directImportVaultRoot }
 	const storedFolder = serveIPC.storeLibrary.get('vaultFolder', '')
 	if ( typeof storedFolder === 'string' && storedFolder.trim() !== '' && path.isAbsolute(storedFolder) ) {
 		return path.resolve(storedFolder)
@@ -3079,6 +3126,7 @@ async function wipeModLibraryForTestingImpl() {
 	serveIPC.storeLibrary.set('modHub', {})
 	serveIPC.storeLibrary.set('sourceHashCache', {})
 	serveIPC.storeLibrary.set(UPDATE_REMOTE_CACHE_STORE_KEY, {})
+	getUpdateRemoteStore().set(UPDATE_REMOTE_CACHE_STORE_KEY, {})
 
 	invalidateModLibrarySummary()
 	await fsPromise.rm(filesFolder, { force : true, recursive : true })
@@ -3978,6 +4026,7 @@ async function cleanupUnusedModLibraryFilesImpl({ hashes } = {}) {
 }
 
 function setModLibraryKeepPinned({ hash, keepPinned } = {}) {
+	if ( directImportVaultRoot !== null ) { throw new Error('Wait for the ModHub download run to finish before changing the keep setting.') }
 	if ( typeof hash !== 'string' || hash === '' ) { throw new Error('No Vault ZIP was selected.') }
 
 	const records = getStoredModLibraryRecords()
@@ -8826,6 +8875,9 @@ async function measureDirectImportZIPSize(id, row = {}) {
 }
 
 let directImportRecordSnapshot = null
+let directImportVaultRoot = null
+const directImportPendingRecords = new Map()
+const DIRECT_IMPORT_RECORD_BATCH_SIZE = 12
 let directImportModHubIDSnapshot = null
 const MODHUB_UNAVAILABLE_TTL_MS = 6 * 60 * 60 * 1000
 let directModHubUnavailableCache = null
@@ -8864,7 +8916,47 @@ function clearModHubListingUnavailable(id) {
 	serveIPC.storeModHubDownloads.set('unavailableListings', cache)
 }
 
-async function registerDirectVaultImport(filePath, metadata) {
+async function flushDirectImportRecords() {
+	if ( directImportPendingRecords.size === 0 ) { return }
+	const startedAt = performance.now()
+	const storePath = serveIPC.storeLibrary.path
+	const tempPath = `${storePath}.${crypto.randomUUID()}.tmp`
+	const records = Object.fromEntries(directImportPendingRecords)
+	try {
+		// Prepare the replacement in a worker. Only publish it if no other save
+		// changed the source while the worker was reading or writing.
+		for ( let attempt = 0; attempt < 3; attempt++ ) {
+			const before = directImportStoreStamp(storePath)
+			// eslint-disable-next-line no-await-in-loop -- each retry must check the latest Vault file before publishing
+			await new Promise((resolve, reject) => {
+				const worker = new Worker(path.join(__dirname, 'lib', 'vaultImportSaveWorker.js'), {
+					workerData : { records, storePath, tempPath },
+				})
+				worker.once('error', reject)
+				worker.once('exit', (code) => {
+					if ( code === 0 ) { resolve() }
+					else { reject(new Error(`Vault save worker exited with code ${code}`)) }
+				})
+			})
+			if ( directImportStoreStamp(storePath) !== before ) { continue }
+			fs.renameSync(tempPath, storePath)
+			directImportPendingRecords.clear()
+			invalidateModLibrarySummary({ deferDiskCleanup : true })
+			logPerformanceDuration('ModHub Vault batch save', startedAt, `records=${Object.keys(records).length}`)
+			return
+		}
+		throw new Error('Vault records changed during the save. Rescan the Vault before retrying.')
+	} finally {
+		await fsPromise.rm(tempPath, { force : true }).catch(() => {})
+	}
+}
+
+function directImportStoreStamp(storePath) {
+	const stat = fs.statSync(storePath, { bigint : true, throwIfNoEntry : false })
+	return stat ? `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : null
+}
+
+async function registerDirectVaultImport(filePath, metadata, batchRegistration = false) {
 	const hash = await hashDirectImportFile(filePath)
 	const target = modLibraryFilePath(hash, metadata.fileName)
 	await fsPromise.mkdir(path.dirname(target), { recursive : true })
@@ -8878,8 +8970,20 @@ async function registerDirectVaultImport(filePath, metadata) {
 			await fsPromise.rename(partial, target)
 		} finally { await fsPromise.rm(partial, { force : true }).catch(() => {}) }
 	}
-	const record = await registerModLibraryFile(filePath, metadata)
-	if ( directImportRecordSnapshot !== null ) { directImportRecordSnapshot[record.hash] = { filePath : record.libraryPath, size : record.size } }
+	const options = batchRegistration
+		? { deferInvalidate : true, deferStore : true, records : directImportRecordSnapshot }
+		: {}
+	const record = await registerModLibraryFile(filePath, metadata, null, options)
+	if ( batchRegistration ) {
+		directImportPendingRecords.set(record.hash, directImportRecordSnapshot[record.hash])
+		if ( directImportPendingRecords.size === DIRECT_IMPORT_RECORD_BATCH_SIZE ) {
+			try { await flushDirectImportRecords() } catch (err) {
+				serveIPC.log.warning('mod-vault', 'ModHub Vault batch save failed; will retry at the end of the run', err.message)
+			}
+		}
+	} else if ( directImportRecordSnapshot !== null ) {
+		directImportRecordSnapshot[record.hash] = { filePath : record.libraryPath, size : record.size }
+	}
 	if ( directImportModHubIDSnapshot !== null && metadata.modHubID !== null && typeof metadata.modHubID !== 'undefined' ) {
 		directImportModHubIDSnapshot.add(String(metadata.modHubID))
 	}
@@ -8887,7 +8991,8 @@ async function registerDirectVaultImport(filePath, metadata) {
 }
 
 const directVaultImports = new (require('./lib/vaultImportService').VaultImportService)({
-	begin : () => {
+	begin : (options) => {
+		if ( options.batchRegistration === true ) { directImportVaultRoot = modLibraryFolder() }
 		directImportRecordSnapshot = getRawStoredModLibraryRecords()
 		directImportModHubIDSnapshot = new Set(Object.values(directImportRecordSnapshot).flatMap((record) => safeModArray(record?.modHubIDs)))
 	},
@@ -8897,7 +9002,12 @@ const directVaultImports = new (require('./lib/vaultImportService').VaultImportS
 		const metadata = await fetchModHubMetadata(id)
 		return metadata?.categoryPath ?? []
 	},
-	end : () => { directImportRecordSnapshot = null; directImportModHubIDSnapshot = null },
+	end : () => {
+		directImportVaultRoot = null
+		directImportRecordSnapshot = null
+		directImportModHubIDSnapshot = null
+		directImportPendingRecords.clear()
+	},
 	exists : async (hash) => {
 		const record = directImportRecordSnapshot?.[hash]
 		if ( !record || typeof record.filePath !== 'string' ) { return false }
@@ -8911,6 +9021,7 @@ const directVaultImports = new (require('./lib/vaultImportService').VaultImportS
 	hasModHubID : (id) => directImportModHubIDSnapshot?.has(String(id)) === true,
 	inspect : inspectDirectVaultImport,
 	register : registerDirectVaultImport,
+	flushRegistration : flushDirectImportRecords,
 	resolve : resolveDirectVaultImport,
 	isModHubUnavailable : isModHubListingUnavailable,
 	recordModHubUnavailable : recordModHubListingUnavailable,
@@ -8999,7 +9110,7 @@ ipcMain.handle('modhub-downloader:download', async (event, payload = {}) => {
 		event.sender.id,
 		selected,
 		(progress) => { if ( !event.sender.isDestroyed() ) { event.sender.send('modhub-downloader:progress', progress) } else { directVaultImports.cancel(event.sender.id) } },
-		{ liveConcurrency : true, concurrency : payload.concurrency ?? 1, skipExistingModHub : true }
+		{ batchRegistration : true, liveConcurrency : true, concurrency : payload.concurrency ?? 1, skipExistingModHub : true }
 	), true)
 	const selectedIDs = new Set(selected.map((entry) => entry?.id).filter((id) => typeof id === 'string'))
 	const report = {
@@ -9118,6 +9229,7 @@ function applyVaultScanMetadataUpdate(records, payload = {}) {
 }
 
 ipcMain.handle('vault:updateScanMetadata', (_, payload) => {
+	if ( directImportVaultRoot !== null ) { return { count : 0, ok : false, error : 'Wait for the ModHub download run to finish.' } }
 	flushUpdateMetadataCache()
 	return updateVaultScanMetadata(payload)
 })
@@ -9740,7 +9852,10 @@ async function processModFolders(force = false) {
 	serveIPC.loadWindow.open('mods')
 	serveIPC.loadWindow.total(0, true)
 	serveIPC.loadWindow.current(0, true)
-	serveIPC.loadWindow.doReady(() => { funcLib.processor.readOnDisk() })
+	serveIPC.loadWindow.doReady(async () => {
+		const data = vaultStore === null ? await loadVaultStartupData() : null
+		funcLib.processor.readOnDisk(vaultStore === null ? data?.records : null)
+	})
 }
 
 // MARK: run scan (post)
@@ -9760,7 +9875,7 @@ modQueueRunner.on('process-mods-done', () => {
 	funcLib.gameSet.gameXML(13)
 	serveIPC.isProcessing = false
 	refreshClientModList()
-	scheduleModLibraryIndexesAfterScan(2500)
+	if ( serveIPC.windowLib.isValid('vault') ) { scheduleModLibraryIndexesAfterScan(2500) }
 
 	if ( serveIPC.modCollect.isDangerMods ) {
 		const trashPromises = []
@@ -9903,7 +10018,6 @@ app.whenReady().then(() => {
 		const mainWindowCreateStartedAt = performance.now()
 		serveIPC.windowLib.createMainWindow(() => {
 			logPerformanceDuration('Main window startup callback', mainWindowCreateStartedAt)
-			scheduleModLibraryIndexesAfterScan(2500)
 
 			if ( serveIPC.storeSet.has('modFolders') ) {
 				serveIPC.modFolders   = new Set(serveIPC.storeSet.get('modFolders'))

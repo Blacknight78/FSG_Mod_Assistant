@@ -37,7 +37,7 @@ async function main() {
           await fs.writeFile(target, 'valid ' + asset.url)
         } finally { concurrent-- }
       },
-      register: async (file, meta) => { registrations++; records.set(await hash(file), meta) },
+      register: async (file, meta, batch) => { registrations++; records.set(await hash(file), { ...meta, batch }) },
     }
     const service = new VaultImportService(deps)
     const progress = () => {}
@@ -90,13 +90,25 @@ async function main() {
     assert.equal(maximum, 2)
     assert.equal((await fs.readdir(temp)).filter(n=>n.startsWith('fsg-vault-import-')).length, 0)
 
+    let flushes = 0
+    deps.flushRegistration = async () => {
+      assert.equal(service.busy, true)
+      flushes++
+    }
+    result = await service.resolve(1, 'https://github.com/a/batched', progress)
+    result = await service.run(1, [{id:result.rows[0].id, asset:0}], progress, { batchRegistration:true })
+    assert.equal(result.rows[0].status, 'Imported')
+    assert.equal(flushes, 1)
+    assert.ok([...records.values()].some(meta => meta.batch === true))
+
     result = await service.resolve(1, 'https://github.com/a/cancel1\nhttps://github.com/a/cancel2\nhttps://github.com/a/cancel3', progress)
     const before = registrations
-    const active = service.run(1, result.rows.map(r=>({id:r.id, asset:0})), progress)
+    const active = service.run(1, result.rows.map(r=>({id:r.id, asset:0})), progress, { batchRegistration:true })
     service.cancel(1)
     result = await active
     assert.equal(result.cancelled, true)
     assert.equal(registrations, before)
+    assert.equal(flushes, 2)
     assert.equal(result.rows.filter(r=>r.status==='Cancelled').length, 3)
     assert.equal(service.busy, false)
     console.log('PASS: folder recursion, duplicates, invalid ZIPs, changed sources, URL validation, ownership, release choices, bounded downloads, partial failure, cancellation, staging cleanup')
