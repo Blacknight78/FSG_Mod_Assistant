@@ -26,6 +26,7 @@ const {
 	reviewReasonLabels,
 	sourceTypeLabel,
 	stateSummaryText,
+	updateStateLabel,
 } = UpdateCandidateModel
 
 function manualSourceResult(entry) {
@@ -192,12 +193,23 @@ function renderEmpty(messageKey) {
 	updateSelectedCount()
 }
 
-function rowCandidateState(row) {
-	return candidateUpdateState({
+function rowCandidate(row) {
+	return {
 		downloadURL : row.dataset.hasDownload === 'true' ? 'available' : null,
 		needsReview : row.dataset.needsReview === 'true',
 		packageMismatch : null,
-	})
+	}
+}
+
+function rowCandidateState(row) {
+	return candidateUpdateState(rowCandidate(row))
+}
+
+function collectionUpdateBanner(rows) {
+	if ( rows.length === 0 ) { return I18N.defer('update_list_none_found', false) }
+	const counts = candidateStateCounts(rows.map((row) => rowCandidate(row)))
+	const total = `${rows.length} ${I18N.defer('update_list_found', false)}`
+	return `${total} ${updateStateLabel('review')}: ${counts.review}. ${updateStateLabel('manual')}: ${counts.manual}.`
 }
 
 function visibleUpdateRows() {
@@ -229,18 +241,10 @@ function updateSelectedCount() {
 	const selectedRows = getSelectedCheckboxes()
 		.map((checkbox) => checkbox.closest('.update-candidate-row'))
 		.filter((row) => row !== null && visibleRowSet.has(row))
-	const selectedStateCounts = candidateStateCounts(selectedRows.map((row) => ({
-		downloadURL : row.dataset.hasDownload === 'true' ? 'available' : null,
-		needsReview : row.dataset.needsReview === 'true',
-		packageMismatch : null,
-	})))
+	const selectedStateCounts = candidateStateCounts(selectedRows.map((row) => rowCandidate(row)))
 	const stateSummary = MA.byId('updateStateSummary')
 	if ( stateSummary !== null ) {
-		stateSummary.textContent = stateSummaryText(visibleRows.map((row) => ({
-			downloadURL : row.dataset.hasDownload === 'true' ? 'available' : null,
-			needsReview : row.dataset.needsReview === 'true',
-			packageMismatch : null,
-		})))
+		stateSummary.textContent = stateSummaryText(visibleRows.map((row) => rowCandidate(row)))
 	}
 	MA.byIdHTML('selectedCount', `${I18N.defer('update_list_selected', false)} ${selectedCount}`)
 	MA.byId('openSelectedButton').disabled = selectedCount === 0
@@ -497,11 +501,7 @@ async function displayCandidates(candidates, renderID, forceRemoteRefresh = fals
 	applyNeedsReviewFilter()
 	updateSelectedCount()
 
-	const reviewCount = updateRows.filter((row) => row.needsReview).length
-	MA.byIdHTML(
-		'updateStatus',
-		updateRows.length === 0 ? I18N.defer('update_list_none_found', false) : `${updateRows.length} ${I18N.defer('update_list_found', false)}${reviewCount === 0 ? '' : `; ${reviewCount} need review`}`
-	)
+	MA.byIdHTML('updateStatus', collectionUpdateBanner([...listDiv.querySelectorAll('.update-candidate-row')]))
 }
 
 async function startFromModList(modCollect, forceRemoteRefresh = false) {
