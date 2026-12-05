@@ -95,8 +95,9 @@ window.UpdateCandidateModel = (() => {
 		}
 
 		const sourceURL = record.sourceURL ?? ''
-		if ( /^https:\/\/github\.com\//iu.test(sourceURL) ) {
-			addSource({ modHubID : null, sourceType : 'github', sourceURL })
+		const sourceType = sourceInfoFromURL(sourceURL).type
+		if ( sourceType === 'github' || sourceType === 'itch' ) {
+			addSource({ modHubID : null, sourceType, sourceURL })
 		}
 
 		return sources
@@ -188,10 +189,26 @@ window.UpdateCandidateModel = (() => {
 		return reasons
 	}
 
+	function comparableItchVersion(version) {
+		return typeof version === 'string' && /^\d{1,8}(?:\.\d{1,8}){0,3}$/u.test(version)
+	}
+
 	function collectionRemoteDecision(entry, result, {
 		versionCompare = compareVersions,
 		versionDifferent,
 	} = {}) {
+		if ( entry.sourceType === 'itch' ) {
+			const versions = [...entry.local]
+			const available = result.ok === true && versions.some((local) => comparableItchVersion(local) && versionCompare(local, result.version) < 0)
+			const needsManualCheck = result.ok !== true || versions.some((local) => !comparableItchVersion(local))
+			return {
+				available,
+				canInstall : available && !needsManualCheck && !result.manualDownloadReason,
+				includeCandidate : available || needsManualCheck,
+				reviewReasons : needsManualCheck ? ['manualSource', 'versionUnclear'] : (result.manualDownloadReason ? ['manualOnly'] : []),
+				status : available ? 'Update available' : needsManualCheck ? 'Open on itch.io' : 'Up to date',
+			}
+		}
 		const allowUnknownDifference = entry.sourceType === 'github'
 		const available = result.ok === true && isUpdateAvailable(entry.local, result.version, {
 			allowUnknownDifference,
@@ -213,6 +230,10 @@ window.UpdateCandidateModel = (() => {
 			!modName.toLocaleLowerCase().includes(assetName.toLocaleLowerCase())
 	}
 
+	function canStoreVaultUpdate(candidate) {
+		return candidate.verifiedItchZIP === true || Boolean(candidate.downloadURL)
+	}
+
 	function vaultReviewReasons(candidate, {
 		normalizeModName = defaultNormalizeModName,
 	} = {}) {
@@ -220,7 +241,7 @@ window.UpdateCandidateModel = (() => {
 		if ( candidate.packageMismatch !== null && typeof candidate.packageMismatch === 'object' ) {
 			reasons.push('packageMismatch')
 		}
-		if ( candidate.downloadURL === null ) {
+		if ( !canStoreVaultUpdate(candidate) ) {
 			reasons.push('manualOnly')
 		}
 		if ( candidate.sourceType === 'modhub' && modHubReleasedLabel(candidate.modHubReleased) === 'not recorded' ) {
@@ -245,6 +266,18 @@ window.UpdateCandidateModel = (() => {
 	}
 
 	function vaultRemoteDecision(group, remote) {
+		if ( group.sourceType === 'itch' ) {
+			const comparison = (group.localVersions ?? []).every((version) => comparableItchVersion(version))
+				? compareCatalogueVersion(group.localVersions, remote?.version)
+				: null
+			const manualReason = remote?.ok !== true ? remote?.error ?? 'Could not verify the public itch.io ZIP.' :
+				(comparison === null ? 'The Vault version could not be compared clearly.' : null)
+			return {
+				available : manualReason === null && comparison.needsDetails,
+				localVersion : comparison?.localVersion ?? newestVersion(group.localVersions),
+				manualReason,
+			}
+		}
 		if ( remote?.ok !== true || typeof remote.version !== 'string' ) {
 			return {
 				available : false,
@@ -260,7 +293,7 @@ window.UpdateCandidateModel = (() => {
 
 	function candidateUpdateState(candidate) {
 		if ( candidate.packageMismatch !== null && typeof candidate.packageMismatch === 'object' ) { return 'packageMismatch' }
-		if ( candidate.downloadURL === null ) { return 'manual' }
+		if ( !canStoreVaultUpdate(candidate) ) { return 'manual' }
 		if ( candidate.needsReview === true ) { return 'review' }
 		return 'ready'
 	}
@@ -295,7 +328,9 @@ window.UpdateCandidateModel = (() => {
 	}
 
 	function addCollectionCandidate(candidates, entry) {
-		const candidateKey = `${entry.modName}::${entry.sourceType}`
+		const candidateKey = entry.sourceType === 'itch' ?
+			`${entry.modName}::itch::${entry.collectionKey}::${entry.sourceURL}` :
+			`${entry.modName}::${entry.sourceType}`
 		candidates[candidateKey] ??= {
 			collectionKeys : [],
 			collections : [],
@@ -337,7 +372,9 @@ window.UpdateCandidateModel = (() => {
 
 		if ( sourceInfo.type === 'github' ) {
 			addCandidate('github', sourceURL)
-		} else if ( ['itch', 'kingmods', 'manual'].includes(sourceInfo.type) && isWebURL(sourceURL) ) {
+		} else if ( sourceInfo.type === 'itch' && !thisMod.fileDetail.isDisabled ) {
+			addCandidate('itch', sourceURL)
+		} else if ( ['kingmods', 'manual'].includes(sourceInfo.type) && isWebURL(sourceURL) ) {
 			addCandidate(sourceInfo.type, sourceURL)
 		} else if ( sourceInfo.type === 'modhub' && thisMod.modHub.id === null && isWebURL(sourceURL) ) {
 			addCandidate('modhub', sourceURL)
@@ -380,6 +417,7 @@ window.UpdateCandidateModel = (() => {
 		candidateGroupKey,
 		candidateStateCounts,
 		candidateUpdateState,
+		canStoreVaultUpdate,
 		collectionRemoteDecision,
 		collectionReviewReasons,
 		compareCatalogueVersion,

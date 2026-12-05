@@ -196,7 +196,7 @@
 		</div>
 		<div class="vault-update-shell mx-2 mb-3">
 			<aside class="vault-update-action-rail" aria-label="Vault update actions">
-				<span class="vault-update-rail-tip" data-bs-placement="right" data-bs-toggle="tooltip" tabindex="0" title="Start update scan: check remote GitHub and ModHub sources for the currently filtered Vault candidates.">
+				<span class="vault-update-rail-tip" data-bs-placement="right" data-bs-toggle="tooltip" tabindex="0" title="Start update scan: check remote ModHub, GitHub, and itch.io sources for the currently filtered Vault candidates.">
 					<button type="button" id="vaultUpdatesStart" class="btn btn-sm btn-primary vault-update-rail-button">
 						<i aria-hidden="true" class="bi bi-play-circle"></i>
 						<span>Start scan</span>
@@ -259,11 +259,11 @@
 								<div class="fs-5 fw-bold" id="vaultUpdateFilterSkipped">0</div>
 							</div>
 						</div>
-						<div class="col-6 col-lg-3">
+						<div class="col-6 col-lg-3" id="vaultUpdateOtherSourceCount">
 							<div class="border rounded p-2 h-100">
 								<div class="small text-body-secondary">No supported source</div>
 								<div class="fs-5 fw-bold" id="vaultUpdateNoSourceSkipped">0</div>
-								<button class="btn btn-sm btn-outline-info mt-1 w-100" disabled id="vaultUpdateReviewNoSource" title="Review Vault mods that matched the current filters but cannot be checked because they have no ModHub or GitHub update source." type="button">Review</button>
+								<button class="btn btn-sm btn-outline-info mt-1 w-100" disabled id="vaultUpdateReviewNoSource" title="Review Vault mods that matched the current filters but cannot be checked because they have no supported ModHub, GitHub, or itch.io update source." type="button">Review</button>
 							</div>
 						</div>
 					</div>
@@ -284,12 +284,12 @@
 			<aside class="vault-update-side-panel" aria-label="Vault update filters and selection">
 				<div class="mb-3">
 					<label class="form-label small" for="vaultUpdateProfileSelect">Update profile</label>
-					<select class="form-select form-select-sm" data-bs-placement="bottom" data-bs-toggle="tooltip" id="vaultUpdateProfileSelect" title="Load a saved set of Vault update filters. Profiles store tags, Any/All modes, collection, state, review filters, ignored setting, and sort order.">
+					<select class="form-select form-select-sm" data-bs-placement="bottom" data-bs-toggle="tooltip" id="vaultUpdateProfileSelect" title="Load a saved set of Vault update filters. Profiles store sources, tags, Any/All modes, collection, state, review filters, ignored setting, and sort order.">
 						<option value="">No saved profile</option>
 					</select>
 					<input class="form-control form-control-sm mt-1" data-bs-placement="bottom" data-bs-toggle="tooltip" id="vaultUpdateProfileName" maxlength="60" placeholder="Profile name to save" title="Type a new name to save the current filters, or select an existing profile and save again to update it." type="text">
 					<div class="d-flex gap-2 mt-2">
-						<button class="btn btn-sm btn-outline-info w-100" data-bs-placement="bottom" data-bs-toggle="tooltip" id="vaultUpdateProfileSave" title="Save the current collection, custom tags, auto tags, Any/All modes, ignored setting, update state, review filters, and sort order under the typed profile name." type="button">Save</button>
+						<button class="btn btn-sm btn-outline-info w-100" data-bs-placement="bottom" data-bs-toggle="tooltip" id="vaultUpdateProfileSave" title="Save the current filters and sort order under the typed profile name." type="button">Save</button>
 						<button class="btn btn-sm btn-outline-danger w-100" data-bs-placement="bottom" data-bs-toggle="tooltip" id="vaultUpdateProfileDelete" title="Delete the currently selected saved profile." type="button">Delete</button>
 					</div>
 				</div>
@@ -321,6 +321,35 @@
 						<label class="btn btn-outline-secondary" data-bs-placement="bottom" data-bs-toggle="tooltip" for="vaultUpdateAutoTagModeAll" title="A Vault mod matches only if it has every selected auto tag.">All tags</label>
 					</div>
 				</div>
+				<fieldset class="mb-3">
+					<legend class="form-label small">Sources</legend>
+					<div class="row g-2">
+						<div class="col-6">
+							<div class="form-check">
+								<input checked class="form-check-input vault-update-filter-input vault-update-source-filter" id="vaultSourceModHub" type="checkbox" value="modhub">
+								<label class="form-check-label" for="vaultSourceModHub">ModHub</label>
+							</div>
+						</div>
+						<div class="col-6">
+							<div class="form-check">
+								<input checked class="form-check-input vault-update-filter-input vault-update-source-filter" id="vaultSourceGitHub" type="checkbox" value="github">
+								<label class="form-check-label" for="vaultSourceGitHub">GitHub</label>
+							</div>
+						</div>
+						<div class="col-6">
+							<div class="form-check">
+								<input checked class="form-check-input vault-update-filter-input vault-update-source-filter" id="vaultSourceItch" type="checkbox" value="itch">
+								<label class="form-check-label" for="vaultSourceItch">itch.io</label>
+							</div>
+						</div>
+						<div class="col-6">
+							<div class="form-check">
+								<input checked class="form-check-input vault-update-filter-input vault-update-source-filter" id="vaultSourceOther" type="checkbox" value="other">
+								<label class="form-check-label" for="vaultSourceOther">Other</label>
+							</div>
+						</div>
+					</div>
+				</fieldset>
 				<div class="mb-3">
 					<label class="form-label small" for="vaultUpdateSortFilter">Sort by</label>
 					<select class="form-select form-select-sm" id="vaultUpdateSortFilter">
@@ -432,7 +461,7 @@
 			</div>
 			<button class="btn btn-sm btn-outline-secondary" id="vaultUpdateIgnoreClose" type="button">Close</button>
 		</div>
-		<div class="alert alert-info small">Mods on this list are skipped before the updater contacts ModHub or GitHub. Search your Vault to add or remove a mod.</div>
+		<div class="alert alert-info small">Mods on this list are skipped before the updater contacts update sources. Search your Vault to add or remove a mod.</div>
 		<label class="form-label" for="vaultUpdateIgnoreSearch">Find a Vault mod</label>
 		<input autocomplete="off" class="form-control mb-3" id="vaultUpdateIgnoreSearch" placeholder="Search by mod name, filename, or collection" type="search">
 		<div class="list-group vault-no-source-list" id="vaultUpdateIgnoreRows"></div>
@@ -447,14 +476,14 @@
 			<button class="btn btn-sm btn-outline-secondary" id="vaultNoSourceClose" type="button">Close</button>
 		</div>
 		<div class="alert alert-info small">
-			These Vault mods matched the current filters, but the updater could not find a ModHub ID or GitHub source. Double-click a row to edit its Source URL here. Right-click a row only when you need the full details window.
+			These Vault mods matched the current filters, but the updater could not find a ModHub, GitHub, or itch.io source. Double-click a row to edit its Source URL here. Right-click a row only when you need the full details window.
 		</div>
 		<div class="vault-no-source-editor mb-3 d-none" id="vaultNoSourceEditor">
 			<div class="small text-body-secondary mb-1">Editing source for</div>
 			<div class="fw-bold mb-2" id="vaultNoSourceEditName"></div>
 			<label class="form-label" for="vaultNoSourceEditURL">Source URL</label>
 			<div class="input-group">
-				<input class="form-control" id="vaultNoSourceEditURL" placeholder="https://github.com/owner/repository or ModHub page" type="url">
+				<input class="form-control" id="vaultNoSourceEditURL" placeholder="ModHub, GitHub, or itch.io project URL" type="url">
 				<button class="btn btn-success" id="vaultNoSourceSaveURL" type="button">Save</button>
 				<button class="btn btn-outline-secondary" id="vaultNoSourceClearURL" type="button">Clear</button>
 				<button class="btn btn-outline-primary" id="vaultNoSourceOpenDetail" type="button">Full details</button>

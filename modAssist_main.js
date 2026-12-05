@@ -28,6 +28,7 @@ const { Transform } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 const StreamZip = require('node-stream-zip')
 const { XMLParser } = require('fast-xml-parser')
+const { checkItchUpdate, itchProjectURL } = require('./lib/itchUpdateCheck.js')
 const remoteCheckDiagnostics = new AsyncLocalStorage()
 const modUpdateDiagnostics = new AsyncLocalStorage()
 const vaultMutationContext = new AsyncLocalStorage()
@@ -140,6 +141,7 @@ function requestAppConfirm(options = {}) {
 	const requestID = appConfirmRequestID.toString()
 	const payload = {
 		cancelText : options.cancelText ?? 'Cancel',
+		focusCancel : options.focusCancel === true,
 		id         : requestID,
 		hideCancel : options.hideCancel === true,
 		message    : options.message ?? '',
@@ -587,38 +589,32 @@ ipcMain.on('folders:edit',    () => {
 })
 ipcMain.on('folders:reload', () => { processModFolders(true) })
 ipcMain.on('folders:open',   (_, CKey) => { shell.openPath(serveIPC.modCollect.mapCollectionToFolder(CKey)) })
-ipcMain.on('folders:remove', (_, CKey) => {
+ipcMain.on('folders:remove', async (_, CKey) => {
 	const folder = serveIPC.modCollect.mapCollectionToFolder(CKey)
-	const userChoice = dialog.showMessageBoxSync(serveIPC.windowLib.win.main, {
-		cancelId  : 1,
-		defaultId : 1,
-		message   : `${__('remove_folder_message')}\n\n${folder}`,
-		title     : __('remove_folder__title'),
-		type      : 'question',
-
-		buttons : [
-			serveIPC.__('bad_folder_action_delete'),
-			serveIPC.__('save_manage_button_cancel'),
-		],
+	if ( typeof folder !== 'string' || !serveIPC.modFolders.has(folder) ) { return }
+	const confirmed = await requestAppConfirm({
+		cancelText  : __('file_op_key_esc'),
+		focusCancel : true,
+		message     : `${__('remove_folder_message')}\n\n${folder}`,
+		okClass     : 'btn-warning',
+		okText      : 'Stop tracking',
+		subtitle    : 'The folder and its mod files stay on disk.',
+		title       : __('remove_folder__title'),
 	})
-
-	switch (userChoice) {
-		case 0: {
-			if ( serveIPC.modFolders.delete(folder) ) {
-				serveIPC.log.notice('folder-opts', 'Folder removed from tracking', folder)
-				funcLib.prefs.saveFolders()
-				serveIPC.modCollect.removeCollection(CKey)
-				invalidateModLibrarySummary()
-				funcLib.general.toggleFolderDirty()
-				refreshClientModList(false)
-			} else {
-				serveIPC.log.warning('folder-opts', 'Folder NOT removed from tracking', folder)
-			}
-			break
-		}
-		default :
-			serveIPC.log.info('folder-opts', 'Folder remove canceled', folder)
+	if ( !confirmed ) {
+		serveIPC.log.info('folder-opts', 'Folder remove canceled', folder)
+		return
 	}
+	if ( serveIPC.modCollect.mapCollectionToFolder(CKey) !== folder || !serveIPC.modFolders.delete(folder) ) {
+		serveIPC.log.warning('folder-opts', 'Folder NOT removed from tracking', folder)
+		return
+	}
+	serveIPC.log.notice('folder-opts', 'Folder removed from tracking', folder)
+	funcLib.prefs.saveFolders()
+	serveIPC.modCollect.removeCollection(CKey)
+	invalidateModLibrarySummary()
+	funcLib.general.toggleFolderDirty()
+	refreshClientModList(false)
 })
 ipcMain.on('folders:alpha', () => {
 	const newOrder = []
@@ -1699,7 +1695,8 @@ async function fetchWithTimeout(url, options = {}, consume = null) {
 	const timeout = setTimeout(() => { controller.abort() }, UPDATE_REMOTE_FETCH_TIMEOUT_MS)
 	timeout.unref?.()
 	try {
-		const response = await fetch(url, { ...options, signal : controller.signal })
+		const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal
+		const response = await fetch(url, { ...options, signal })
 		if ( diagnostics && !response.ok ) { diagnostics.httpErrors++ }
 		if ( diagnostics && [403, 429].includes(response.status) ) { diagnostics.http403or429++ }
 		return consume === null ? response : await consume(response)
@@ -1759,6 +1756,14 @@ async function cachedRemoteUpdate(key, force, lookup, diagnostics = null) {
 
 ipcMain.handle('settings:site:githubLatest', async (_, sourceURL, force = false) =>
 	measuredRemoteUpdate(`github:v2:${sourceURL}`, force, () => getGitHubLatestUpdate(sourceURL)))
+ipcMain.handle('update:itchLatest', async (_, sourceURL, modName, force = false) => {
+	const projectURL = itchProjectURL(sourceURL)
+	if ( projectURL === null || typeof modName !== 'string' || ! /^[a-z\d_-]{1,200}$/iu.test(modName) ) {
+		return { error : 'The saved link or mod name is outside the supported itch.io download format.', ok : false, source : 'itch' }
+	}
+	return measuredRemoteUpdate(`itch:v5:${projectURL}:${modName.toLowerCase()}`, force === true,
+		() => checkItchUpdate(projectURL, modName, fetchWithTimeout))
+})
 ipcMain.handle('settings:site:modHubLatest', async (_, modHubID, force = false) =>
 	measuredRemoteUpdate(`modhub:${modHubID}`, force, () => getModHubLatestUpdate(modHubID, force)))
 ipcMain.handle('vault:updateModHubCatalogue', (_, modHubIDs = []) => {
@@ -1793,7 +1798,7 @@ ipcMain.handle('vault:updateCheckPerformance', (_, payload = {}) => {
 	const skipped = Number.isFinite(payload.skipped) ? payload.skipped.toString() : '0'
 	const force = payload.force === true
 	serveIPC.log.info('performance', `Vault update check took ${durationMS} ms groups=${groups} candidates=${candidates} skipped=${skipped} force=${force.toString()}`)
-	for ( const source of ['modhub', 'github'] ) {
+	for ( const source of ['modhub', 'github', 'itch'] ) {
 		const stats = payload.sources?.[source]
 		if ( !stats ) { continue }
 		const fields = Object.entries(stats).filter(([, value]) => Number.isFinite(value)).map(([key, value]) => `${key}=${value.toFixed(1)}`).join(' ')
@@ -2042,10 +2047,16 @@ function uniqueCleanNumberArray(values) {
 	return [...new Set(values.filter((value) => Number.isFinite(value)))]
 }
 
+function versionParts(version) {
+	const parts = version.replace(/^v/iu, '').split(/\D+/u).filter((part) => part !== '').map((part) => Number.parseInt(part, 10))
+	while ( parts.length > 1 && parts.at(-1) === 0 ) { parts.pop() }
+	return parts
+}
+
 function compareModVersions(localVersion, remoteVersion) {
 	if ( typeof localVersion !== 'string' || typeof remoteVersion !== 'string' ) { return Number.NaN }
-	const localParts = localVersion.replace(/^v/iu, '').split(/\D+/u).filter((part) => part !== '').map((part) => Number.parseInt(part, 10))
-	const remoteParts = remoteVersion.replace(/^v/iu, '').split(/\D+/u).filter((part) => part !== '').map((part) => Number.parseInt(part, 10))
+	const localParts = versionParts(localVersion)
+	const remoteParts = versionParts(remoteVersion)
 	if ( localParts.length === 0 || remoteParts.length === 0 ) { return Number.NaN }
 
 	for ( let index = 0; index < Math.max(localParts.length, remoteParts.length); index++ ) {
@@ -3067,6 +3078,7 @@ let modLibraryIndexIdleTimer = null
 let modLibraryIndexCleanupTimer = null
 let modLibraryIndexRevision = 0
 let modFolderScanStartedAt = null
+let modListPublicationAfterScan = Promise.resolve()
 
 function scheduleModLibraryIndexCleanup(delay = 30000) {
 	clearTimeout(modLibraryIndexCleanupTimer)
@@ -5258,12 +5270,44 @@ async function downloadUpdateToVault(download, options = {}) {
 	return withVaultMutation(() => measureModUpdate('vault', download, () => storeDownloadedVaultUpdate(download, options)))
 }
 
+function savedItchUpdateProject(download) {
+	const project = itchProjectURL(download.sourceURL)
+	if ( project === null || project !== itchProjectURL(serveIPC.storeSites.get(download.modName, '')) ) {
+		throw new Error('The saved itch.io source changed. Refresh update checks before installing.')
+	}
+	return project
+}
+
+function vaultItchUpdateProject(download) {
+	const project = itchProjectURL(download.sourceURL)
+	const modName = normalizeVaultModName(download.modName)
+	const records = getStoredModLibraryRecords()
+	const record = typeof download.vaultHash === 'string' ? records[download.vaultHash] : null
+	const names = vaultRecordUpdateNames(record)
+	const savedURL = names.map((name) => serveIPC.storeSites.get(name, '')).find((url) => url !== '')
+	if ( project === null || !names.includes(modName) || project !== itchProjectURL(savedURL ?? record?.sourceURL) ) {
+		throw new Error('The saved itch.io source changed. Refresh Vault update checks before downloading.')
+	}
+	const modKey = modName.toLowerCase()
+	const alreadyStored = Object.values(records).some((entry) =>
+		vaultRecordUpdateNames(entry).some((name) => name.toLowerCase() === modKey) &&
+		safeModArray(entry.versions).some((version) => compareModVersions(version, download.version) >= 0) &&
+		typeof entry.filePath === 'string' && fs.existsSync(entry.filePath))
+	if ( alreadyStored ) { throw new Error('The Vault already has this version or a newer one. Refresh Vault update checks.') }
+	return project
+}
+
+function vaultRecordUpdateNames(record) {
+	return normalizedVaultModNames([...(record?.modNames ?? []), record?.fileName])
+}
+
 // eslint-disable-next-line complexity
 async function storeDownloadedVaultUpdate(download, options = {}) {
+	const fromItch = download?.sourceType === 'itch'
 	if (
 		typeof download?.fileName !== 'string' ||
 		typeof download?.modName !== 'string' ||
-		typeof download?.url !== 'string'
+		(fromItch ? typeof download?.version !== 'string' : typeof download?.url !== 'string')
 	) {
 		throw new Error('Invalid Vault update candidate')
 	}
@@ -5272,13 +5316,13 @@ async function storeDownloadedVaultUpdate(download, options = {}) {
 	const assetName = safeDownloadFileName(download.fileName)
 	const requestedModName = normalizeVaultModName(download.modName)
 	const tempFolder = path.join(app.getPath('temp'), 'fsg-mod-assistant-vault-updates')
-	const tempPath = path.join(tempFolder, `${Date.now()}-${assetName}`)
+	const tempPath = path.join(tempFolder, `${crypto.randomUUID()}-${assetName}`)
 	const registerOptions = {
 		deferInvalidate : options.deferInvalidate === true,
 		deferStore      : options.deferStore === true,
 		records         : typeof options.records === 'object' && options.records !== null ? options.records : undefined,
 	}
-	let cachedLibrary = findCachedModLibraryFile({
+	let cachedLibrary = fromItch ? null : findCachedModLibraryFile({
 		modName : requestedModName || download.modName,
 		sourceURL : download.sourceURL ?? null,
 		version : download.version,
@@ -5318,7 +5362,16 @@ async function storeDownloadedVaultUpdate(download, options = {}) {
 		}
 
 		await fsPromise.mkdir(tempFolder, { recursive : true })
-		await downloadGitHubZipToPath({ fileName : assetName, url : download.url }, tempPath)
+		if ( fromItch ) {
+			const project = options.vaultOnly === true ? vaultItchUpdateProject(download) : savedItchUpdateProject(download)
+			const result = await measureModUpdatePhase('downloadMS', () => checkItchUpdate(project, download.modName, fetchWithTimeout, {
+				expectedVersion : download.version,
+				filePath        : tempPath,
+			}))
+			if ( !result.ok ) { throw new Error(result.error) }
+		} else {
+			await downloadGitHubZipToPath({ fileName : assetName, url : download.url }, tempPath)
+		}
 		const integrity = validateModZipIntegrity(tempPath, {
 			expectedVersion : download.version,
 			label           : `${sourceName} Vault download`,
@@ -5355,17 +5408,41 @@ async function storeDownloadedVaultUpdate(download, options = {}) {
 	}
 }
 
-async function downloadToVaultAndApplyUpdate(download) {
-	return withVaultMutation(() => measureModUpdate('collection-vault-first', download, () => applyVaultFirstCollectionUpdate(download)))
+async function downloadToVaultAndApplyUpdate(download, onStage) {
+	return withVaultMutation(() => measureModUpdate('collection-vault-first', download, () => applyVaultFirstCollectionUpdate(download, onStage)))
+}
+
+async function replaceCollectionZIP(sourcePath, targetPath, beforeReplace = null) {
+	const stagedPath = path.join(path.dirname(targetPath), `.fsgma-${crypto.randomUUID()}.download`)
+	try {
+		await fsPromise.copyFile(sourcePath, stagedPath, fs.constants.COPYFILE_EXCL)
+		if ( beforeReplace !== null ) { await beforeReplace(stagedPath) }
+		await fsPromise.rename(stagedPath, targetPath)
+	} finally {
+		await fsPromise.rm(stagedPath, { force : true }).catch(() => {})
+	}
+}
+
+function assertItchCollectionTarget(download, targetPath) {
+	savedItchUpdateProject(download)
+	const folder = serveIPC.modCollect.mapCollectionToFolder(download.collectionKey)
+	if ( typeof folder !== 'string' || path.resolve(folder) !== path.dirname(targetPath) || !serveIPC.modFolders.has(folder) ||
+		serveIPC.storeNote.get(`${download.collectionKey}.notes_frozen`, false) ) {
+		throw new Error('The destination collection changed or is frozen. Refresh update checks before installing.')
+	}
+	if ( !fs.lstatSync(targetPath).isFile() ) {
+		throw new Error('The local ZIP must be a regular file. Refresh update checks before installing.')
+	}
 }
 
 // eslint-disable-next-line complexity
-async function applyVaultFirstCollectionUpdate(download) {
+async function applyVaultFirstCollectionUpdate(download, onStage = () => {}) {
+	const fromItch = download?.sourceType === 'itch'
 	if (
 		typeof download?.collectionKey !== 'string' ||
 		typeof download?.fileName !== 'string' ||
 		typeof download?.modName !== 'string' ||
-		typeof download?.url !== 'string'
+		(fromItch ? typeof download?.version !== 'string' : typeof download?.url !== 'string')
 	) {
 		throw new Error('Invalid update candidate')
 	}
@@ -5376,18 +5453,34 @@ async function applyVaultFirstCollectionUpdate(download) {
 
 	const collectionName = serveIPC.modCollect.mapCollectionToName(download.collectionKey) ?? download.collectionName ?? download.collectionKey
 	const targetPath = path.join(serveIPC.modCollect.mapCollectionToFolder(download.collectionKey), path.basename(modRecord.fileDetail.fullPath))
-	const records = getStoredModLibraryRecords()
-	const deferredRegisterOptions = {
+	if ( fromItch && (modRecord.fileDetail.isDisabled || path.resolve(modRecord.fileDetail.fullPath) !== path.resolve(targetPath) ||
+		path.basename(targetPath).toLowerCase() !== `${download.modName.toLowerCase()}.zip`) ) {
+		throw new Error('The local mod must be an enabled ZIP with the matching filename.')
+	}
+	let originalHash
+	let previousVersion = modRecord.modDesc.version
+	if ( fromItch ) {
+		assertItchCollectionTarget(download, targetPath)
+		originalHash = await sha256File(targetPath)
+		previousVersion = validateModZipIntegrity(targetPath, { label : 'Current collection ZIP' }).version
+		const comparison = compareModVersions(previousVersion, download.version)
+		if ( !Number.isFinite(comparison) || comparison >= 0 ) {
+			throw new Error('The selected itch.io version is no longer newer than the local ZIP. Refresh update checks.')
+		}
+	}
+	const deferredRecords = fromItch ? null : getStoredModLibraryRecords()
+	const registerOptions = deferredRecords === null ? {} : {
 		deferInvalidate : true,
 		deferStore      : true,
-		records,
+		records         : deferredRecords,
 	}
-	const vaultResult = await measureModUpdatePhase('vaultStoreMS', () => downloadUpdateToVault(download, deferredRegisterOptions))
+	onStage('vault')
+	const vaultResult = await measureModUpdatePhase('vaultStoreMS', () => downloadUpdateToVault(download, registerOptions))
 	if ( typeof vaultResult?.hash !== 'string' || vaultResult.hash === '' ) {
 		throw new Error('The update was not stored in the Vault.')
 	}
 
-	const vaultRecord = records[vaultResult.hash]
+	const vaultRecord = (deferredRecords ?? getStoredModLibraryRecords())[vaultResult.hash]
 	if ( typeof vaultRecord === 'undefined' ) { throw new Error('Stored Vault update record could not be found.') }
 	if ( typeof vaultRecord.filePath !== 'string' || !fs.existsSync(vaultRecord.filePath) ) { throw new Error('Stored Vault update ZIP could not be found on disk.') }
 
@@ -5395,6 +5488,7 @@ async function applyVaultFirstCollectionUpdate(download) {
 		expectedVersion : download.version,
 		label           : 'Vault update ZIP',
 	})
+	onStage('backup')
 	const backupResult = await measureModUpdatePhase('backupMS', () => backupModToLibrary(targetPath, {
 		collectionName,
 		fileName  : path.basename(targetPath),
@@ -5402,22 +5496,45 @@ async function applyVaultFirstCollectionUpdate(download) {
 		modName   : download.modName,
 		source    : 'Collection',
 		sourceURL : download.sourceURL ?? null,
-		version   : modRecord.modDesc.version,
-	}, deferredRegisterOptions))
-	await measureModUpdatePhase('installCopyMS', () => fsPromise.copyFile(vaultRecord.filePath, targetPath))
-	const targetIntegrity = validateModZipIntegrity(targetPath, {
+		version   : previousVersion,
+	}, registerOptions))
+	if ( fromItch ) {
+		if ( !backupResult.didBackup ) { throw new Error('The local ZIP could not be backed up. The update was not applied.') }
+		if ( backupResult.backupHash !== originalHash ) { throw new Error('The local ZIP changed during the update. Refresh update checks before installing.') }
+		validateModZipIntegrity(backupResult.backupPath, {
+			expectedVersion : previousVersion,
+			label           : 'Vault rollback backup ZIP',
+		})
+	}
+	onStage('install')
+	await measureModUpdatePhase('installCopyMS', () => fromItch ?
+		replaceCollectionZIP(vaultRecord.filePath, targetPath, async () => {
+			assertItchCollectionTarget(download, targetPath)
+			if ( await sha256File(targetPath) !== originalHash ) {
+				throw new Error('The local ZIP changed during the update. Refresh update checks before installing.')
+			}
+			assertItchCollectionTarget(download, targetPath)
+		}) :
+		fsPromise.copyFile(vaultRecord.filePath, targetPath))
+	const targetIntegrity = fromItch ? sourceIntegrity : validateModZipIntegrity(targetPath, {
 		expectedVersion : sourceIntegrity.version,
 		label           : 'Updated collection ZIP',
 	})
 
-	// Vault mutations are serialized, so this batched records object is still current here.
-	// eslint-disable-next-line require-atomic-updates
+	const records = deferredRecords ?? getStoredModLibraryRecords()
+	const installedRecord = records[vaultResult.hash] ?? vaultRecord
 	records[vaultResult.hash] = {
-		...vaultRecord,
-		collections : uniqueCleanArray([...(vaultRecord.collections ?? []), collectionName]),
+		...installedRecord,
+		collections : uniqueCleanArray([...(installedRecord.collections ?? []), collectionName]),
 		updatedAt   : new Date().toISOString(),
 	}
-	await measureModUpdatePhase('finalRecordStoreMS', () => serveIPC.storeLibrary.set('records', records))
+	try {
+		await measureModUpdatePhase('finalRecordStoreMS', () => serveIPC.storeLibrary.set('records', records))
+	} catch (err) {
+		if ( !fromItch ) { throw err }
+		// The ZIP and its rollback backup were already recorded before replacing the local file.
+		serveIPC.log.warning('update', 'Could not associate the installed Vault ZIP with its collection', err.message)
+	}
 	await measureModUpdatePhase('finalInvalidateMS', () => invalidateModLibrarySummary({ deferDiskCleanup : true }))
 
 	return {
@@ -5428,7 +5545,7 @@ async function applyVaultFirstCollectionUpdate(download) {
 		currentLibraryPath : vaultRecord.filePath,
 		fileName : path.basename(targetPath),
 		integrityVersion : targetIntegrity.version,
-		previousVersion : modRecord.modDesc.version,
+		previousVersion,
 		replacedExisting : true,
 		sourceLabel : updateSourceTypeLabel(download.sourceType),
 		targetPath,
@@ -5570,98 +5687,136 @@ function hasRollbackBackup(update) {
 }
 
 function getLatestRollbackEntry(update) {
-	if ( typeof update?.collectionKey !== 'string' || typeof update?.modName !== 'string' ) { return null }
+	return getRollbackEntries(update)[0] ?? null
+}
 
-	const collectionName = typeof update.collectionName === 'string' ?
-		update.collectionName :
-		serveIPC.modCollect.mapCollectionToName(update.collectionKey)
-	const historyEntries = serveIPC.storeHistory.get('entries', [])
+function collectionBackupIndex() {
+	const backups = new Map()
+	for ( const entry of serveIPC.storeHistory.get('entries', []) ) {
+		if ( entry?.action !== 'update_applied' && entry?.action !== 'update_rolled_back' ) { continue }
+		if ( typeof entry.backupPath !== 'string' || typeof entry.targetPath !== 'string' ) { continue }
+		const key = sourceHashCacheKey(entry.targetPath)
+		if ( !backups.has(key) ) { backups.set(key, []) }
+		backups.get(key).push(entry)
+	}
+	return backups
+}
 
-	return historyEntries.find((entry) => {
-		if ( entry?.action !== 'update_applied' ) { return false }
-		if ( entry?.collectionName !== collectionName ) { return false }
-		if ( entry?.modName !== update.modName ) { return false }
-		if ( typeof entry?.backupPath !== 'string' ) { return false }
-		return fs.existsSync(entry.backupPath)
-	}) ?? null
+function installedModZIP(mod) {
+	const filePath = mod?.fileDetail?.fullPath
+	if ( typeof filePath !== 'string' || mod.fileDetail.isFolder || path.extname(filePath).toLowerCase() !== '.zip' ) { return null }
+	return filePath
+}
+
+function olderCollectionBackups(mod, backups) {
+	const filePath = installedModZIP(mod)
+	if ( filePath === null ) { return [] }
+	const version = mod.modDesc?.version
+	const seenVersions = new Set()
+	return (backups.get(sourceHashCacheKey(filePath)) ?? []).filter((entry) => {
+		const backupVersion = entry.previousVersion
+		if ( compareModVersions(version, backupVersion) !== 1 || !fs.existsSync(entry.backupPath) ) { return false }
+		const key = versionParts(backupVersion).join('.')
+		if ( seenVersions.has(key) ) { return false }
+		seenVersions.add(key)
+		return true
+	})
 }
 
 function getRollbackEntries(update) {
 	if ( typeof update?.collectionKey !== 'string' || typeof update?.modName !== 'string' ) { return [] }
-
-	const collectionName = typeof update.collectionName === 'string' ?
-		update.collectionName :
-		serveIPC.modCollect.mapCollectionToName(update.collectionKey)
-	const historyEntries = serveIPC.storeHistory.get('entries', [])
-	const seenBackups = new Set()
-
-	const rollbackEntries = historyEntries
-		.filter((entry) => {
-			if ( entry?.action !== 'update_applied' ) { return false }
-			if ( entry?.collectionName !== collectionName ) { return false }
-			if ( entry?.modName !== update.modName ) { return false }
-			if ( typeof entry?.backupPath !== 'string' ) { return false }
-			if ( !fs.existsSync(entry.backupPath) ) { return false }
-			const backupKey = entry.backupHash ?? entry.backupPath
-			if ( seenBackups.has(backupKey) ) { return false }
-			seenBackups.add(backupKey)
-			return true
-		})
-		.map((entry) => ({
-			action           : entry.action ?? 'unknown',
-			backupHash       : entry.backupHash ?? null,
-			backupPath       : entry.backupPath,
-			collectionName   : entry.collectionName ?? collectionName,
-			currentVersion   : entry.currentVersion ?? null,
-			fileName         : entry.fileName ?? update.fileName ?? null,
-			modName          : entry.modName ?? update.modName,
-			previousVersion  : entry.previousVersion ?? null,
-			source           : entry.source ?? null,
-			sourceURL        : entry.sourceURL ?? null,
-			targetPath       : entry.targetPath ?? null,
-			timestamp        : entry.timestamp ?? null,
-		}))
-
-	return rollbackEntries.some((entry) => entry.previousVersion !== null || entry.currentVersion !== null) ?
-		rollbackEntries.filter((entry) => entry.previousVersion !== null || entry.currentVersion !== null) :
-		rollbackEntries
+	const mod = getCollectionModRecord(update.collectionKey, update.modName)
+	return olderCollectionBackups(mod, collectionBackupIndex())
 }
 
-async function rollbackLatestUpdate(update) {
-	const rollbackEntry = getLatestRollbackEntry(update)
-	if ( rollbackEntry === null ) { throw new Error(`No rollback backup found for: ${update?.modName ?? 'unknown mod'}`) }
-	if ( typeof rollbackEntry.targetPath !== 'string' ) { throw new Error(`Rollback target is missing for: ${update.modName}`) }
-	if ( !fs.existsSync(rollbackEntry.targetPath) ) { throw new Error(`Current mod ZIP not found: ${path.basename(rollbackEntry.targetPath)}`) }
+let vaultVersionIndex = null
 
-	const rollbackIntegrity = validateModZipIntegrity(rollbackEntry.backupPath, { label : 'Rollback backup ZIP' })
-	const currentBackup = await backupModToLibrary(rollbackEntry.targetPath, {
-		collectionName : rollbackEntry.collectionName,
-		fileName       : path.basename(rollbackEntry.targetPath),
-		modName        : rollbackEntry.modName,
-		source         : 'Rollback current',
-		sourceURL      : rollbackEntry.sourceURL ?? null,
-		version        : rollbackEntry.currentVersion ?? null,
+function getVaultVersionIndex() {
+	if ( vaultVersionIndex?.revision === modLibraryIndexRevision ) { return vaultVersionIndex.pending }
+	const revision = modLibraryIndexRevision
+	const pending = new Promise((resolve, reject) => {
+		const worker = new Worker(path.join(__dirname, 'lib', 'vaultStartupWorker.js'), {
+			workerData : { filePath : path.join(app.getPath('userData'), 'mod_library.json'), versionsOnly : true },
+		})
+		worker.once('message', (records) => {
+			const index = new Map()
+			for ( const record of records ) {
+				const key = record.fileName.toLowerCase()
+				if ( !index.has(key) ) { index.set(key, []) }
+				index.get(key).push({ ...record, version : newestKnownVersion(record.versions) })
+			}
+			resolve(revision === modLibraryIndexRevision ? index : getVaultVersionIndex())
+		})
+		worker.once('error', reject)
+		worker.once('exit', (code) => { reject(new Error(`Vault version reader exited without returning data (code ${code})`)) })
+	}).catch((err) => {
+		if ( vaultVersionIndex?.revision === revision ) { vaultVersionIndex = null }
+		serveIPC.log.warning('mod-vault', 'Could not load Vault versions', err.message)
+		return new Map()
 	})
-	await fsPromise.copyFile(rollbackEntry.backupPath, rollbackEntry.targetPath)
-	const targetIntegrity = validateModZipIntegrity(rollbackEntry.targetPath, {
-		expectedVersion : rollbackIntegrity.version,
-		label           : 'Restored collection ZIP',
-	})
+	vaultVersionIndex = { pending, revision }
+	return pending
+}
 
-	return {
-		backupHash     : currentBackup.backupHash,
-		backupPath     : currentBackup.backupPath,
-		collectionName : rollbackEntry.collectionName,
-		currentVersion : targetIntegrity.version,
-		previousVersion : currentBackup.version ?? rollbackEntry.currentVersion ?? null,
-		rollbackHash   : rollbackEntry.backupHash ?? null,
-		rollbackPath   : rollbackEntry.backupPath,
-		rollbackVersion : rollbackIntegrity.version,
-		targetPath     : rollbackEntry.targetPath,
+function newerVaultVersions(mod, filePath, index) {
+	const gameVersion = mod.gameVersion ?? mod.fileDetail?.gameVersion
+	const choices = (index.get(path.basename(filePath).toLowerCase()) ?? [])
+		.filter((record) => {
+			if ( compareModVersions(mod.modDesc?.version, record.version) !== -1 ) { return false }
+			if ( gameVersion && record.gameVersions.length !== 0 && !record.gameVersions.includes(Number(gameVersion)) ) { return false }
+			return fs.existsSync(record.filePath)
+		})
+		.sort((left, right) => compareModVersions(right.version, left.version) || String(right.updatedAt).localeCompare(String(left.updatedAt)))
+	const seenVersions = new Set()
+	return choices.filter(({ version }) => {
+		const key = versionParts(version).join('.')
+		if ( seenVersions.has(key) ) { return false }
+		seenVersions.add(key)
+		return true
+	})
+}
+
+function assertCollectionVersionTarget(entry) {
+	const folder = serveIPC.modCollect.mapCollectionToFolder(entry.collectionKey)
+	const parent = sourceHashCacheKey(path.dirname(entry.targetPath))
+	if ( typeof folder !== 'string' || !serveIPC.modFolders.has(folder) ||
+		(parent !== sourceHashCacheKey(folder) && parent !== sourceHashCacheKey(path.join(folder, '_disabled'))) ||
+		!fs.lstatSync(entry.targetPath).isFile() ) {
+		throw new Error('The collection ZIP is no longer available. Reopen the version picker.')
+	}
+	if ( serveIPC.storeNote.get(`${entry.collectionKey}.notes_frozen`, false) ) {
+		throw new Error('The collection is frozen. Unfreeze it before changing the mod version.')
 	}
 }
 
-async function rollbackHistoryEntry(entry) {
+async function verifyCollectionVersionChoice(entry, version, isUpdate) {
+	assertCollectionVersionTarget(entry)
+	const originalHash = await sha256File(entry.targetPath)
+	const selectedHash = entry.backupHash ?? await sha256File(entry.backupPath)
+	const previousVersion = validateModZipIntegrity(entry.targetPath, { label : 'Current collection ZIP' }).version
+	if ( compareModVersions(previousVersion, version) !== (isUpdate ? -1 : 1) ) {
+		throw new Error('The installed version changed. Reopen the version picker.')
+	}
+	return { originalHash, previousVersion, selectedHash }
+}
+
+async function replaceWithVerifiedCollectionVersion(entry, currentBackup, { originalHash, selectedHash }) {
+	if ( currentBackup.backupHash !== originalHash || await sha256File(currentBackup.backupPath) !== originalHash ) {
+		throw new Error('The installed ZIP changed during backup. Reopen the version picker.')
+	}
+	await replaceCollectionZIP(entry.backupPath, entry.targetPath, async (stagedPath) => {
+		if ( await sha256File(stagedPath) !== selectedHash ) {
+			throw new Error('The selected Vault ZIP changed. Reopen the version picker.')
+		}
+		if ( await sha256File(entry.targetPath) !== originalHash ) {
+			throw new Error('The installed ZIP changed during the operation. Reopen the version picker.')
+		}
+		assertCollectionVersionTarget(entry)
+	})
+}
+
+// eslint-disable-next-line complexity
+async function rollbackHistoryEntry(entry, onStage, choice) {
 	if ( typeof entry?.backupPath !== 'string' || !fs.existsSync(entry.backupPath) ) {
 		throw new Error('Rollback backup file was not found')
 	}
@@ -5669,18 +5824,31 @@ async function rollbackHistoryEntry(entry) {
 		throw new Error('Current mod ZIP was not found')
 	}
 
-	const rollbackIntegrity = validateModZipIntegrity(entry.backupPath, { label : 'Rollback backup ZIP' })
+	const isUpdate = choice?.kind === 'update'
+	const rollbackIntegrity = validateModZipIntegrity(entry.backupPath, {
+		expectedVersion : choice?.version ?? null,
+		label           : isUpdate ? 'Vault update ZIP' : 'Rollback backup ZIP',
+	})
+	const checked = choice ? await verifyCollectionVersionChoice(entry, rollbackIntegrity.version, isUpdate) : null
+	const previousVersion = checked?.previousVersion ?? entry.currentVersion ?? null
 	const collectionName = entry.collectionName ?? 'updates'
+	onStage('backup')
 	const currentBackup = await backupModToLibrary(entry.targetPath, {
 		collectionName,
 		fileName  : path.basename(entry.targetPath),
 		modName   : entry.modName ?? path.basename(entry.targetPath, '.zip'),
-		source    : 'Rollback current',
+		source    : isUpdate ? 'Collection' : 'Rollback current',
 		sourceURL : entry.sourceURL ?? null,
-		version   : entry.currentVersion ?? null,
+		version   : previousVersion,
 	})
-	await fsPromise.copyFile(entry.backupPath, entry.targetPath)
-	const targetIntegrity = validateModZipIntegrity(entry.targetPath, {
+	if ( !currentBackup.didBackup ) { throw new Error('The current ZIP could not be backed up.') }
+	onStage(isUpdate ? 'install' : 'restore')
+	if ( checked ) {
+		await replaceWithVerifiedCollectionVersion(entry, currentBackup, checked)
+	} else {
+		await replaceCollectionZIP(entry.backupPath, entry.targetPath)
+	}
+	const targetIntegrity = choice ? rollbackIntegrity : validateModZipIntegrity(entry.targetPath, {
 		expectedVersion : rollbackIntegrity.version,
 		label           : 'Restored collection ZIP',
 	})
@@ -5692,7 +5860,7 @@ async function rollbackHistoryEntry(entry) {
 		currentVersion : targetIntegrity.version,
 		fileName       : entry.fileName ?? path.basename(entry.targetPath),
 		modName        : entry.modName ?? path.basename(entry.targetPath, '.zip'),
-		previousVersion : currentBackup.version ?? entry.currentVersion ?? null,
+		previousVersion,
 		rollbackHash   : entry.backupHash ?? null,
 		rollbackPath   : entry.backupPath,
 		rollbackVersion : rollbackIntegrity.version,
@@ -5706,6 +5874,17 @@ function processModFoldersAndWait() {
 		modQueueRunner.once('process-mods-done', () => { resolve() })
 		processModFolders(true)
 	})
+}
+
+async function refreshCollectionAfterUpdate() {
+	// A scan already underway may have enumerated the collection before the ZIP was replaced.
+	while ( serveIPC.isProcessing ) {
+		// eslint-disable-next-line no-await-in-loop
+		await new Promise((resolve) => { modQueueRunner.once('process-mods-done', resolve) })
+	}
+	funcLib.general.toggleFolderDirty()
+	await processModFoldersAndWait()
+	await modListPublicationAfterScan
 }
 
 // eslint-disable-next-line complexity
@@ -9271,7 +9450,7 @@ function vaultUpdateVersionMismatchDetails(message) {
 
 async function downloadVaultUpdateWithResult(download) {
 	try {
-		const result = await downloadUpdateToVault(download)
+		const result = await downloadUpdateToVault(download, { vaultOnly : true })
 		return decorateVaultUpdateDownloadResult(download, result)
 	} catch (err) {
 		return failedVaultUpdateDownloadResult(download, err)
@@ -9515,104 +9694,127 @@ ipcMain.handle('vault:saveTags', async (_, payload) => {
 		return { ok : false, error : err.message }
 	}
 })
-ipcMain.handle('history:rollbackEntry', async (_, entry) => {
+async function runCollectionRollback(event, entry, choice = null) {
+	const onStage = (stage) => {
+		if ( !event.sender.isDestroyed() ) { event.sender.send('update:rollbackProgress', { stage }) }
+	}
+	const isUpdate = choice?.kind === 'update'
 	try {
-		const backupFolder = path.join(app.getPath('userData'), 'update-backups')
-		await fsPromise.mkdir(backupFolder, { recursive : true })
-
-		const rollbackResult = await rollbackHistoryEntry(entry)
+		onStage(isUpdate ? 'verifyUpdate' : 'verify')
+		const restored = await withVaultMutation(() => rollbackHistoryEntry(entry, onStage, choice))
 		addCollectionHistoryEntry({
-			action           : 'update_rolled_back',
-			backupHash       : rollbackResult.backupHash,
-			backupPath       : rollbackResult.backupPath,
-			collectionName   : rollbackResult.collectionName,
-			currentVersion   : rollbackResult.currentVersion ?? null,
-			fileName         : rollbackResult.fileName,
+			action           : isUpdate ? 'update_applied' : 'update_rolled_back',
+			currentHash      : isUpdate ? restored.rollbackHash : null,
+			currentLibraryPath : isUpdate ? restored.rollbackPath : null,
+			backupHash       : restored.backupHash,
+			backupPath       : restored.backupPath,
+			collectionName   : restored.collectionName,
+			currentVersion   : restored.currentVersion,
+			fileName         : restored.fileName,
 			integrityChecked : true,
-			integrityVersion : rollbackResult.currentVersion ?? null,
-			modName          : rollbackResult.modName,
-			previousVersion  : rollbackResult.previousVersion ?? null,
-			replacedExisting : rollbackResult.backupPath !== null,
-			rollbackHash     : rollbackResult.rollbackHash,
-			rollbackVersion  : rollbackResult.rollbackVersion ?? null,
-			source           : 'Rollback',
-			sourceURL        : rollbackResult.sourceURL,
-			stagedPath       : rollbackResult.rollbackPath,
-			targetPath       : rollbackResult.targetPath,
+			integrityVersion : restored.currentVersion,
+			modName          : restored.modName,
+			previousVersion  : restored.previousVersion,
+			replacedExisting : restored.backupPath !== null,
+			rollbackHash     : isUpdate ? null : restored.rollbackHash,
+			rollbackVersion  : isUpdate ? null : restored.rollbackVersion,
+			source           : isUpdate ? 'Vault' : 'Rollback',
+			sourceURL        : restored.sourceURL,
+			stagedPath       : restored.rollbackPath,
+			targetPath       : restored.targetPath,
 		})
-
-		funcLib.general.toggleFolderDirty()
-		await processModFoldersAndWait()
-		return { ok : true }
+		onStage('refresh')
+		let refreshWarning
+		try {
+			await refreshCollectionAfterUpdate()
+		} catch (err) {
+			serveIPC.log.warning('update', 'Could not refresh the main mod list after version change', err.message)
+			refreshWarning = 'Could not refresh the main mod list. Use Reload collections to update the display.'
+		}
+		const modColUUID = getCollectionModRecord(entry.collectionKey, restored.modName)?.colUUID
+		return { modColUUID, ok : true, refreshWarning, version : restored.currentVersion }
 	} catch (err) {
+		serveIPC.log.warning('update', 'Mod version change failed', err.message)
 		return { ok : false, error : err.message }
 	}
-})
+}
+
+ipcMain.handle('history:rollbackEntry', (event, entry) => runCollectionRollback(event, entry))
 ipcMain.handle('update:hasRollbackBackup', (_, update) => hasRollbackBackup(update))
 ipcMain.handle('update:rollbackEntries', (_, update) => getRollbackEntries(update))
-ipcMain.handle('update:rollbackEntry', async (_, entry) => {
-	try {
-		const rollbackResult = await rollbackHistoryEntry(entry)
-		addCollectionHistoryEntry({
-			action           : 'update_rolled_back',
-			backupHash       : rollbackResult.backupHash,
-			backupPath       : rollbackResult.backupPath,
-			collectionName   : rollbackResult.collectionName,
-			currentVersion   : rollbackResult.currentVersion ?? null,
-			fileName         : rollbackResult.fileName,
-			integrityChecked : true,
-			integrityVersion : rollbackResult.currentVersion ?? null,
-			modName          : rollbackResult.modName,
-			previousVersion  : rollbackResult.previousVersion ?? null,
-			replacedExisting : rollbackResult.backupPath !== null,
-			rollbackHash     : rollbackResult.rollbackHash,
-			rollbackVersion  : rollbackResult.rollbackVersion ?? null,
-			source           : 'Rollback',
-			sourceURL        : rollbackResult.sourceURL,
-			stagedPath       : rollbackResult.rollbackPath,
-			targetPath       : rollbackResult.targetPath,
-		})
-
-		funcLib.general.toggleFolderDirty()
-		await processModFoldersAndWait()
-		return { ok : true }
-	} catch (err) {
-		return { ok : false, error : err.message }
-	}
+ipcMain.handle('update:rollbackEntry', (event, update) => {
+	const entry = getRollbackEntries(update).find((candidate) => candidate.backupPath === update.backupPath)
+	if ( !entry ) { return { ok : false, error : 'That older backup is no longer available.' } }
+	return runCollectionRollback(event, { ...entry, collectionKey : update.collectionKey }, { version : entry.previousVersion })
 })
-ipcMain.handle('update:rollbackLatest', async (_, update) => {
-	try {
-		const backupFolder = path.join(app.getPath('userData'), 'update-backups')
-		await fsPromise.mkdir(backupFolder, { recursive : true })
-
-		const rollbackResult = await rollbackLatestUpdate(update)
-		addCollectionHistoryEntry({
-			action           : 'update_rolled_back',
-			backupHash       : rollbackResult.backupHash,
-			backupPath       : rollbackResult.backupPath,
-			collectionName   : rollbackResult.collectionName,
-			currentVersion   : rollbackResult.currentVersion ?? null,
-			fileName         : update.fileName ?? null,
-			integrityChecked : true,
-			integrityVersion : rollbackResult.currentVersion ?? null,
-			modName          : update.modName,
-			previousVersion  : rollbackResult.previousVersion ?? null,
-			replacedExisting : rollbackResult.backupPath !== null,
-			rollbackHash     : rollbackResult.rollbackHash,
-			rollbackVersion  : rollbackResult.rollbackVersion ?? null,
-			source           : 'Rollback',
-			sourceURL        : update.sourceURL ?? null,
-			stagedPath       : rollbackResult.rollbackPath,
-			targetPath       : rollbackResult.targetPath,
-		})
-
-		funcLib.general.toggleFolderDirty()
-		await processModFoldersAndWait()
-		return { ok : true }
-	} catch (err) {
-		return { ok : false, error : err.message }
-	}
+ipcMain.handle('update:rollbackLatest', (event, update) => {
+	const entry = getLatestRollbackEntry(update)
+	if ( entry === null ) { return { ok : false, error : 'No older backup was found for this mod.' } }
+	return runCollectionRollback(event, { ...entry, collectionKey : update.collectionKey }, { version : entry.previousVersion })
 })
+
+async function mainModVersionChoices(modID) {
+	const index = await getVaultVersionIndex()
+	const mod = typeof modID === 'string' ? serveIPC.modCollect.modColUUIDToRecord(modID) : null
+	const targetPath = installedModZIP(mod)
+	if ( targetPath === null ) { return { currentVersion : null, choices : [] } }
+	const collectionKey = mod.currentCollection
+	const modName = mod.fileDetail.shortName
+	const currentVersion = mod.modDesc?.version ?? null
+	const older = olderCollectionBackups(mod, collectionBackupIndex()).map((entry) => ({
+		entry     : { ...entry, collectionKey },
+		id        : `rollback:${crypto.createHash('sha256').update(entry.backupPath).digest('hex')}`,
+		kind      : 'rollback',
+		timestamp : entry.timestamp,
+		version   : entry.previousVersion,
+	}))
+	const newer = newerVaultVersions(mod, targetPath, index).map((record) => ({
+		entry : {
+			backupHash     : record.hash,
+			backupPath     : record.filePath,
+			collectionKey,
+			collectionName : serveIPC.modCollect.mapCollectionToName(collectionKey),
+			fileName       : path.basename(targetPath),
+			modName,
+			sourceURL      : record.sourceURL,
+			targetPath,
+		},
+		id        : `vault:${record.hash}`,
+		kind      : 'update',
+		timestamp : null,
+		version   : record.version,
+	}))
+	return { currentVersion, choices : [...older, ...newer] }
+}
+
+ipcMain.handle('main:modVersionAvailability', async (_, modIDs) => {
+	if ( !Array.isArray(modIDs) || modIDs.length === 0 ) { return {} }
+	const index = await getVaultVersionIndex()
+	const backups = collectionBackupIndex()
+	const result = {}
+	for ( const id of modIDs ) {
+		if ( typeof id !== 'string' ) { continue }
+		const mod = serveIPC.modCollect.modColUUIDToRecord(id)
+		const filePath = installedModZIP(mod)
+		if ( filePath === null ) { continue }
+		const older = olderCollectionBackups(mod, backups).length !== 0
+		const newer = newerVaultVersions(mod, filePath, index).length !== 0
+		if ( older || newer ) { result[id] = { older, newer } }
+	}
+	return result
+})
+
+ipcMain.handle('main:rollbackChoices', async (_, modID) => {
+	const { currentVersion, choices } = await mainModVersionChoices(modID)
+	return { currentVersion, choices : choices.map(({ id, kind, timestamp, version }) => ({ id, kind, timestamp, version })) }
+})
+ipcMain.handle('main:restoreRollbackChoice', async (event, { modID, id } = {}) => {
+	const { choices } = await mainModVersionChoices(modID)
+	const selected = choices.find((choice) => choice.id === id)
+	if ( !selected ) { return { ok : false, error : 'That version is no longer available for this mod. Reopen the version picker.' } }
+	return runCollectionRollback(event, selected.entry, selected)
+})
+
 ipcMain.handle('update:vaultAvailability', (_, updates) => {
 	try {
 		if ( !Array.isArray(updates) ) { return [] }
@@ -9635,9 +9837,16 @@ ipcMain.handle('update:vaultAvailability', (_, updates) => {
 		return { ok : false, error : err.message }
 	}
 })
-ipcMain.handle('update:downloadApplySelected', async (_, downloads) => {
+ipcMain.handle('update:downloadApplySelected', async (event, downloads) => {
 	const results = []
 	let failedDownloadIndex = null
+	let error = null
+	const sendProgress = (stage, modName = '', completed = results.length) => {
+		const sender = event?.sender
+		if ( sender && !sender.isDestroyed() ) {
+			sender.send('update:applyProgress', { completed, modName, stage, total : downloads.length })
+		}
+	}
 	try {
 		if ( !Array.isArray(downloads) || downloads.length === 0 ) {
 			return { ok : false, error : 'No downloadable updates selected' }
@@ -9646,10 +9855,11 @@ ipcMain.handle('update:downloadApplySelected', async (_, downloads) => {
 		const backupFolder = path.join(app.getPath('userData'), 'update-backups')
 		await fsPromise.mkdir(backupFolder, { recursive : true })
 
-		const updateCount = await downloads.reduce(async (previousCount, download) => {
+		await downloads.reduce(async (previousCount, download) => {
 			const count = await previousCount
 			failedDownloadIndex = count
-			const updateResult = await downloadToVaultAndApplyUpdate(download)
+			sendProgress('prepare', download.modName)
+			const updateResult = await downloadToVaultAndApplyUpdate(download, (stage) => sendProgress(stage, download.modName))
 			results.push({ ...download, collectionName : updateResult.collectionName, ok : true, vaultFileName : updateResult.vaultFileName, vaultFirst : true })
 			failedDownloadIndex = null
 			addCollectionHistoryEntry({
@@ -9673,20 +9883,29 @@ ipcMain.handle('update:downloadApplySelected', async (_, downloads) => {
 			})
 			return count + 1
 		}, Promise.resolve(0))
-
-		funcLib.general.toggleFolderDirty()
-		await processModFoldersAndWait()
-		return { count : updateCount, ok : true, results }
 	} catch (err) {
-		const count = results.length
+		error = err.message
+		const succeeded = results.length
+		serveIPC.log.warning('update', 'Via Vault failed', err.message)
 		if ( Array.isArray(downloads) ) {
-			for ( const [index, download] of downloads.slice(count).entries() ) {
-				const failed = index + count === failedDownloadIndex
+			for ( const [index, download] of downloads.slice(succeeded).entries() ) {
+				const failed = index + succeeded === failedDownloadIndex
 				results.push({ ...download, ok : false, skipped : !failed, error : failed ? err.message : 'Not attempted because the update run stopped after an error.' })
 			}
 		}
-		return { count, ok : false, error : err.message, results }
 	}
+	const count = results.filter((result) => result.ok).length
+	if ( count > 0 ) {
+		try {
+			sendProgress('refresh', '', count)
+			await refreshCollectionAfterUpdate()
+		} catch (err) {
+			serveIPC.log.warning('update', 'Could not refresh the main mod list after Via Vault', err.message)
+			const refreshError = 'Could not refresh the main mod list. Use Reload collections to update the display.'
+			error = error === null ? refreshError : `${error} ${refreshError}`
+		}
+	}
+	return error === null ? { count, ok : true, results } : { count, ok : false, error, results }
 })
 ipcMain.on('dispatch:resolve', (_, key) => { serveIPC.windowLib.createNamedWindow('resolve', { shortName : key }) })
 
@@ -9787,7 +10006,7 @@ function refreshClientModList(closeLoader = true) {
 	serveIPC.isGamePolling = currentVersion > 17 && pollGame
 	
 	// updateGameRunning()
-	serveIPC.windowLib.sendModList(
+	const publication = serveIPC.windowLib.sendModList(
 		{
 			activeCollection       : serveIPC.gameSetOverride.index,
 			cacheGameSave          : serveIPC.cacheGameSave,
@@ -9812,6 +10031,7 @@ function refreshClientModList(closeLoader = true) {
 	)
 	serveIPC.windowLib.sendToValidWindow('version', 'win:forceRefresh')
 	logPerformanceDuration('Client mod list refresh dispatch', startedAt, `closeLoader=${closeLoader.toString()}`)
+	return publication
 }
 
 function refreshUpdateList() {
@@ -9874,7 +10094,10 @@ modQueueRunner.on('process-mods-done', () => {
 	funcLib.gameSet.gameXML(15)
 	funcLib.gameSet.gameXML(13)
 	serveIPC.isProcessing = false
-	refreshClientModList()
+	modListPublicationAfterScan = refreshClientModList()
+	modListPublicationAfterScan.catch((err) => {
+		serveIPC.log.warning('mod-processor', 'Could not publish the scanned mod list', err.message)
+	})
 	if ( serveIPC.windowLib.isValid('vault') ) { scheduleModLibraryIndexesAfterScan(2500) }
 
 	if ( serveIPC.modCollect.isDangerMods ) {

@@ -48,6 +48,10 @@ function modHubReleasedText(result) {
 }
 
 function sourceBadgeText(entry, result) {
+	if ( entry.sourceType === 'itch' && result.ok ) {
+		return result.manualDownloadReason ? '<span class="badge text-bg-info">Verified itch.io version</span>' :
+			'<span class="badge text-bg-info">Verified itch.io ZIP</span>'
+	}
 	if ( result.source === 'modhub' ) {
 		return '<span class="badge text-bg-info">ModHub update</span>'
 	}
@@ -71,7 +75,13 @@ function manualSourceMessage(sourceType) {
 	return `${sourceTypeLabel(sourceType)} is a manual download source. Open the web page to check and install updates manually.`
 }
 
-function statusText(result) {
+function statusText(result, decision) {
+	if ( result.source === 'itch' ) {
+		const message = !result.ok ? result.error :
+			decision.canInstall ? 'Select this update and choose Via Vault to install it.' :
+				result.manualDownloadReason ?? 'The local version could not be compared. Open itch.io to check the release.'
+		return DATA.escapeSpecial(message)
+	}
 	if ( isManualSourceType(result.source) ) {
 		return manualSourceMessage(result.source)
 	}
@@ -84,7 +94,8 @@ function statusText(result) {
 	return I18N.defer('update_status_failed', false)
 }
 
-function downloadStatusText(result) {
+function downloadStatusText(result, decision) {
+	if ( result.source === 'itch' && decision.canInstall ) { return '' }
 	if ( isManualSourceType(result.source) ) {
 		return `<span class="badge text-bg-warning">${sourceTypeLabel(result.source)} manual download</span>`
 	}
@@ -138,6 +149,7 @@ async function mapWithConcurrency(entries, limit, mapper) {
 let activeRenderID = 0
 let loadedInitialModList = false
 let updateBusyDepth = 0
+const installState = { running : false }
 
 function showUpdateBusyProgress(label = '', value = null) {
 	const wrapper = MA.byId('updateBusyProgress')
@@ -248,7 +260,7 @@ function updateSelectedCount() {
 	}
 	MA.byIdHTML('selectedCount', `${I18N.defer('update_list_selected', false)} ${selectedCount}`)
 	MA.byId('openSelectedButton').disabled = selectedCount === 0
-	MA.byId('downloadSelectedButton').disabled = downloadableCount === 0
+	MA.byId('downloadSelectedButton').disabled = downloadableCount === 0 || installState.running
 	MA.byId('selectAllButton').disabled = visibleRows.length === 0
 	MA.byId('selectReadyButton').disabled = visibleRows.filter((row) => rowCandidateState(row) === 'ready').length === 0
 	MA.byId('selectNoneButton').disabled = selectedCount === 0
@@ -304,7 +316,7 @@ function openSelectedSources() {
 
 function getSelectedDownloadCandidates() {
 	return getSelectedCheckboxes()
-		.filter((checkbox) => typeof checkbox.dataset.downloadUrl === 'string')
+		.filter((checkbox) => checkbox.dataset.canInstall === 'true')
 		.map((checkbox) => ({
 			collectionKey : checkbox.dataset.collectionKey,
 			collectionName : checkbox.dataset.collectionName,
@@ -347,31 +359,70 @@ function removeAppliedUpdateRows(downloads) {
 	updateSelectedCount()
 }
 
-async function downloadSelectedZIPs() {
-	const downloads = getSelectedDownloadCandidates()
-	if ( downloads.length === 0 ) { return }
+function showInstallProgress({ stage, modName = '', completed = 0, total }) {
+	const steps = {
+		backup  : 'Backing up the current ZIP',
+		install : 'Updating the collection ZIP',
+		prepare : 'Checking the local ZIP',
+		refresh : 'Refreshing the collection',
+		vault   : 'Downloading, verifying, and saving to the Vault',
+	}
+	const label = steps[stage] ?? steps.prepare
+	const status = modName === '' ? `${label}…` : `${label} for ${modName}…`
+	window.OperationProgress.setStatus(status, `${completed} of ${total} installed`)
+}
 
+function finishInstallProgress({ ok, count = 0, results = [], error }, total) {
+	const installed = results.filter((item) => item?.ok)
+	const message = ok ? (total === 1 && installed.length === 1 ?
+		`${installed[0].modName} was updated to ${installed[0].version}.` :
+		`${count} of ${total} updates installed from the Vault.`) :
+		`${count} of ${total} updates installed. ${error ?? 'The update did not finish.'}`
+	MA.byIdText('updateStatus', message)
+	window.OperationProgress.finish(ok ? 'Update complete' : 'Update failed', message)
+}
+
+async function downloadSelectedZIPs() {
+	if ( installState.running || updateBusyDepth > 0 ) { return }
+	const downloads = getSelectedDownloadCandidates()
+	if ( downloads.length === 0 || !window.OperationProgress.start('Update via Vault') ) { return }
+
+	installState.running = true
 	MA.byId('downloadSelectedButton').disabled = true
+	MA.byId('refreshUpdatesButton').disabled = true
 	MA.byIdHTML('updateStatus', `${I18N.defer('update_list_updating', false)} Updates are stored in the Vault first, then copied to the collection.`)
-	beginUpdateBusy(`0 / ${downloads.length}`, 0)
+	showInstallProgress({ stage : 'prepare', modName : downloads[0].modName, total : downloads.length })
 	try {
 		const result = await window.update_IPC.downloadApplySelected(downloads)
+		finishInstallProgress(result, downloads.length)
 		window.UpdateRunReport.show('updateStatus', 'Collection update report', (result.results ?? []).map((item) => ({ detail : item.error ?? `Version ${item.version ?? ''}${item.vaultFileName ? ` from Vault ZIP ${item.vaultFileName}` : ''}`, name : item.modName, source : item.collectionName ?? item.sourceType, status : item.skipped ? 'Not attempted' : item.ok ? 'Updated from Vault' : 'Failed' })), result.error ?? '')
 		removeAppliedUpdateRows(downloads.filter((_item, index) => result.results?.[index]?.ok))
-		setUpdateBusy(`${downloads.length} / ${downloads.length}`, 100)
-		if ( result.ok ) {
-			removeAppliedUpdateRows(downloads)
-			MA.byIdHTML('updateStatus', `${I18N.defer('update_list_update_complete', false)} ${result.count} / ${downloads.length}. Updates were stored in the Vault first, then copied to the collection. Use Refresh update checks to rescan all sources.`)
-		} else {
-			MA.byIdHTML('updateStatus', `${I18N.defer('update_list_update_failed', false)} ${result.error}`)
-		}
-		if ( updateBusyDepth === 1 ) { window.taskCompletion.play(result) }
+		if ( result.ok ) { window.taskCompletion.play(result) }
 	} catch (err) {
+		finishInstallProgress({ ok : false, error : err.message }, downloads.length)
 		window.UpdateRunReport.show('updateStatus', 'Collection update report', downloads.map((item) => ({ name : item.modName, status : 'Unconfirmed', detail : err.message })))
 	} finally {
-		endUpdateBusy()
+		// Only the active install can reach this cleanup.
+		// eslint-disable-next-line require-atomic-updates
+		installState.running = false
+		MA.byId('refreshUpdatesButton').disabled = false
+		updateSelectedCount()
 	}
-	updateSelectedCount()
+}
+
+async function checkCollectionSource(entry, force) {
+	if ( entry.sourceType === 'github' ) {
+		return withTimeout(window.update_IPC.getGitHub(entry.sourceURL, force))
+	}
+	if ( entry.sourceType === 'itch' ) {
+		const result = await withTimeout(window.update_IPC.getItch(entry.sourceURL, entry.modName, force), 40000)
+			.catch(() => ({ ok : false, error : 'Could not complete the itch.io check.' }))
+		return { ...result, source : 'itch', error : result.error === 'timeout' ? 'The itch.io check timed out.' : result.error }
+	}
+	if ( entry.sourceType === 'modhub' && entry.modHubID !== null ) {
+		return withTimeout(window.update_IPC.getModHub(entry.modHubID, force))
+	}
+	return manualSourceResult(entry)
 }
 
 async function displayCandidates(candidates, renderID, forceRemoteRefresh = false) {
@@ -392,14 +443,7 @@ async function displayCandidates(candidates, renderID, forceRemoteRefresh = fals
 	setUpdateBusy(`0 / ${candidateEntries.length}`, 0)
 
 	const updateRows = (await mapWithConcurrency(candidateEntries, 6, async ([, entry]) => {
-		let result
-		if ( entry.sourceType === 'github' ) {
-			result = await withTimeout(window.update_IPC.getGitHub(entry.sourceURL, forceRemoteRefresh))
-		} else if ( entry.sourceType === 'modhub' && entry.modHubID !== null ) {
-			result = await withTimeout(window.update_IPC.getModHub(entry.modHubID, forceRemoteRefresh))
-		} else {
-			result = manualSourceResult(entry)
-		}
+		const result = await checkCollectionSource(entry, forceRemoteRefresh)
 		completeCount++
 		if ( renderID === activeRenderID ) {
 			MA.byIdHTML('updateStatus', `${I18N.defer('update_list_checking', false)} ${completeCount} / ${candidateEntries.length}`)
@@ -410,8 +454,13 @@ async function displayCandidates(candidates, renderID, forceRemoteRefresh = fals
 			versionCompare : DATA.versionCompare,
 			versionDifferent : DATA.versionDifferent,
 		})
-		reportRows.push({ detail : !result.ok ? window.UpdateRunReport.error(result.error) : `Local: ${[...entry.local].join(', ')}; online: ${result.version ?? 'unknown'}`, name : entry.modName, source : `${entry.sourceType}: ${entry.collections.join(', ')}`, status : !result.ok ? 'Failed' : isManualSourceType(entry.sourceType) ? 'Manual check required' : decision.available ? 'Update available' : 'No newer version' })
-		if ( !result.ok ) { return null }
+		reportRows.push({
+			detail : !result.ok ? window.UpdateRunReport.error(result.error) : `Local: ${[...entry.local].join(', ')}; online: ${result.version ?? 'unknown'}`,
+			name   : entry.modName,
+			source : `${entry.sourceLabel}: ${entry.collections.join(', ')}`,
+			status : decision.status ?? (!result.ok ? 'Failed' : isManualSourceType(entry.sourceType) ? 'Manual check required' :
+				decision.available ? 'Update available' : 'No newer version'),
+		})
 		if ( !decision.includeCandidate ) { return null }
 	
 		const collectionList = entry.collections
@@ -423,6 +472,7 @@ async function displayCandidates(candidates, renderID, forceRemoteRefresh = fals
 		const review = decision.reviewReasons
 		return {
 			assetName      : assetName,
+			canInstall     : decision.canInstall ?? (typeof result.downloadURL === 'string'),
 			collectionKey  : collectionKey,
 			collectionName : collectionName,
 			downloadURL    : result.downloadURL ?? null,
@@ -432,23 +482,23 @@ async function displayCandidates(candidates, renderID, forceRemoteRefresh = fals
 			needsReview    : review.length !== 0,
 			node           : DATA.templateEngine('update_line', {
 				collections   : collectionList.join(''),
-				downloadStatus : downloadStatusText(result),
+				downloadStatus : downloadStatusText(result, decision),
 				iconImage     : `<img class="img-fluid" src="${DATA.iconMaker(entry.icon)}" />`,
 				localVersion  : DATA.escapeSpecial([...entry.local].sort().join(', ')),
 				modHubReleased : modHubReleasedText(result),
 				realName      : entry.title,
-				remoteVersion : DATA.escapeSpecial(result.version),
+				remoteVersion : DATA.escapeSpecial(result.version ?? 'unknown'),
 				reviewNote    : reviewNoteText(review),
 				shortName     : DATA.escapeSpecial(entry.modName),
 				sourceBadge   : sourceBadgeText(entry, result),
 				sourceName    : DATA.escapeSpecial(entry.sourceLabel),
-				statusText    : statusText(result),
+				statusText    : statusText(result, decision),
 				vaultStatus   : '<div class="small mb-2 update-vault-status"></div>',
 			}),
 			review,
 			sourceType : entry.sourceType,
 			sourceURL : entry.sourceURL,
-			version   : result.version,
+			version   : result.version ?? '',
 		}
 	})).filter((x) => x !== null)
 
@@ -462,13 +512,13 @@ async function displayCandidates(candidates, renderID, forceRemoteRefresh = fals
 	})))
 	const availabilityRows = Array.isArray(vaultAvailability) ? vaultAvailability : []
 
-	for ( const [index, { assetName, collectionKey, collectionName, downloadURL, modHubID, modHubReleased, modName, needsReview, node, review, sourceType, sourceURL, version }] of updateRows.entries() ) {
+	for ( const [index, { assetName, canInstall, collectionKey, collectionName, downloadURL, modHubID, modHubReleased, modName, needsReview, node, review, sourceType, sourceURL, version }] of updateRows.entries() ) {
 		const row = node.firstElementChild
 		const vaultStatus = node.querySelector('.update-vault-status')
-		if ( vaultStatus !== null ) { vaultStatus.innerHTML = vaultStatusText(availabilityRows[index]) }
+		if ( vaultStatus !== null && sourceType !== 'itch' ) { vaultStatus.innerHTML = vaultStatusText(availabilityRows[index]) }
 		row.classList.add('bg-warning-subtle', 'update-candidate-row')
-		row.dataset.hasDownload = downloadURL !== null ? 'true' : 'false'
-		row.dataset.inVault = availabilityRows[index]?.inVault === true ? 'true' : 'false'
+		row.dataset.hasDownload = canInstall ? 'true' : 'false'
+		row.dataset.inVault = sourceType !== 'itch' && availabilityRows[index]?.inVault === true ? 'true' : 'false'
 		row.dataset.needsReview = needsReview ? 'true' : 'false'
 		row.dataset.reviewReasons = review.join(',')
 		row.dataset.updateState = rowCandidateState(row)
@@ -482,11 +532,13 @@ async function displayCandidates(candidates, renderID, forceRemoteRefresh = fals
 			selectCheckbox.dataset.modName = modName
 		}
 		if ( downloadURL !== null ) { selectCheckbox.dataset.downloadUrl = downloadURL }
+		selectCheckbox.dataset.canInstall = row.dataset.hasDownload
 		selectCheckbox.dataset.remoteVersion = version
 		selectCheckbox.dataset.sourceUrl = sourceURL
 		selectCheckbox.dataset.sourceType = sourceType
 		selectCheckbox.addEventListener('change', updateSelectedCount)
 		const sourceButton = node.querySelector('.update-source-button')
+		if ( sourceType === 'itch' ) { sourceButton.textContent = 'Open on itch.io' }
 		sourceButton.dataset.sourceUrl = sourceURL
 		sourceButton.addEventListener('click', (event) => {
 			const buttonURL = event.currentTarget.dataset.sourceUrl
@@ -572,5 +624,7 @@ window.addEventListener('DOMContentLoaded', () => {
 		loadedInitialModList = true
 		startFromModList(modCollect)
 	})
-
+	window.update_IPC.receive('update:applyProgress', (progress) => {
+		if ( installState.running ) { showInstallProgress(progress) }
+	})
 })

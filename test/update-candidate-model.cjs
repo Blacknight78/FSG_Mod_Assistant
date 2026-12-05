@@ -75,6 +75,19 @@ const manualDecision = model.collectionRemoteDecision({
 assert.equal(manualDecision.available, false)
 assert.equal(manualDecision.includeCandidate, true)
 assert.equal(manualDecision.reviewReasons.join(','), 'manualSource,noDirectZip')
+const itchResult = { ok : true, source : 'itch', version : '1.1.0.0', hasDownload : false, downloadURL : null }
+const checkItch = (local, result = itchResult) => model.collectionRemoteDecision({ local : new Set([local]), sourceType : 'itch' }, result)
+assert.equal(checkItch('1.0.0.0').status, 'Update available')
+assert.equal(checkItch('1.0.0.0').includeCandidate, true)
+assert.equal(checkItch('1.0.0.0').canInstall, true)
+assert.equal(checkItch('1.0.0.0').reviewReasons.length, 0)
+assert.equal(checkItch('1.1.0.0').status, 'Up to date')
+assert.equal(checkItch('1.1.0.0').canInstall, false)
+assert.equal(checkItch('1.2.0.0').includeCandidate, false)
+assert.equal(checkItch('1.0-beta').status, 'Open on itch.io')
+assert.equal(checkItch('1.0.0.0', { ok : false }).includeCandidate, true)
+assert.equal(checkItch('1.0.0.0', { ok : false }).canInstall, false)
+assert.equal(model.candidateUpdateState(itchResult), 'manual')
 assert.equal(model.candidateUpdateState({ downloadURL : null, needsReview : false, packageMismatch : null }), 'manual')
 assert.equal(model.candidateUpdateState({ downloadURL : 'https://example.com/mod.zip', needsReview : true, packageMismatch : null }), 'review')
 assert.equal(model.candidateUpdateState({ downloadURL : 'https://example.com/mod.zip', needsReview : false, packageMismatch : null }), 'ready')
@@ -89,6 +102,30 @@ assert.equal(JSON.stringify(model.candidateStateCounts([
 	ready           : 1,
 	review          : 1,
 }))
+
+const itchSource = model.sourcesForVaultRecord({ sourceURL : 'https://creator.itch.io/fs25-mod' })[0]
+assert.equal(itchSource.sourceType, 'itch')
+const vaultItchDecision = (localVersions, remote = itchResult) => model.vaultRemoteDecision({ localVersions, sourceType : 'itch' }, remote)
+assert.equal(vaultItchDecision(['1.0.0.0']).available, true)
+assert.equal(vaultItchDecision(['1.0.0.0', '1.1.0.0']).available, false)
+assert.equal(vaultItchDecision(['1.0.0.0', '1.2.0.0']).localVersion, '1.2.0.0')
+assert.equal(vaultItchDecision(['1.0-beta']).available, false)
+assert.match(vaultItchDecision([]).manualReason, /Vault version could not be compared/u)
+const unverifiableZIP = vaultItchDecision(['1.0.0.0'], { error : 'ZIP exceeds 32 MiB', ok : false })
+assert.equal(unverifiableZIP.available, false)
+assert.equal(unverifiableZIP.manualReason, 'ZIP exceeds 32 MiB')
+const readyItchZIP = model.applyVaultReviewState({
+	assetName : 'FS25_TestMod.zip',
+	downloadURL : null,
+	localVersion : '1.0.0.0',
+	modName : 'FS25_TestMod',
+	packageMismatch : null,
+	remoteVersion : '1.1.0.0',
+	sourceType : 'itch',
+	verifiedItchZIP : true,
+}, { normalizeModName : (name) => name.replace(/\.zip$/iu, '') })
+assert.equal(model.canStoreVaultUpdate(readyItchZIP), true)
+assert.equal(model.candidateUpdateState(readyItchZIP), 'ready')
 
 const vaultDecision = model.vaultRemoteDecision({
 	localVersions : ['1.0.0', '1.2.0'],

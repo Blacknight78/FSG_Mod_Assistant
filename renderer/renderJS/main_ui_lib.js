@@ -54,7 +54,6 @@ class StateManager {
 	verList     = {}
 	extSites    = {}
 	updateCheckCache = new Map()
-	rollbackCheckCache = new Map()
 	backgroundDisplayRefreshTimer = null
 	scrollJankLastFrame = null
 	scrollJankLastLog = 0
@@ -172,7 +171,6 @@ class StateManager {
 		this.collections         = {}
 		this.mods                = {}
 		this.orderMap            = { keys : [], keyToNum : {}, max : 0, numToKey : {} }
-		this.rollbackCheckCache.clear()
 
 		this.mapCollectionFiles    = new Map()
 		this.mapCollectionDropdown = new Map()
@@ -939,6 +937,7 @@ class StateManager {
 		updateStats.finalPrefsMS = performance.now() - finalPrefsStartedAt
 		const finalDisplayStartedAt = performance.now()
 		this.doDisplay('updateFromData')
+		void this.refreshModVersionBadges()
 		updateStats.finalDisplayMS = performance.now() - finalDisplayStartedAt
 		const finalUiMS = performance.now() - finalUiStartedAt
 
@@ -1759,10 +1758,6 @@ class StateManager {
 			node    : null,
 			overBadges,
 			raw     : thisMod,
-			rollbackCheck : {
-				hasRollback : false,
-				isComplete  : false,
-			},
 			scroll  : document.createElement('scroller-item'),
 			search  : {
 				find_author  : DATA.escapeSpecial(thisMod.modDesc.author).toLowerCase(),
@@ -1777,12 +1772,12 @@ class StateManager {
 				hasModHubUpdate : thisMod.badgeArray.includes('update'),
 				isComplete      : false,
 			},
+			versionChoices : null,
 		}
 		mod.search.find_all = Object.values(mod.search).join(' ')
 
 		mod.scroll.id  = `${thisMod.colUUID}--scroller`
 		this.#refreshModUpdateBadge(thisMod, mod)
-		this.#refreshModRollbackBadge(thisMod, mod)
 
 		return mod
 	}
@@ -1857,7 +1852,8 @@ class StateManager {
 			badgeContain.innerHTML = mod.overBadges
 		} else {
 			for ( const badge of thisMod?.displayBadges?.filter?.((x) => this.#isVisibleRowBadge(x)) || [] ) {
-				badgeContain.appendChild(I18N.buildBadgeMod(badge))
+				const reportBadge = badge.name === 'problem' || badge.name === 'broken'
+				badgeContain.appendChild(reportBadge ? this.#buildIssueReportBadge(badge, thisMod) : I18N.buildBadgeMod(badge))
 			}
 		}
 		if ( isDisabledMod ) { badgeContain.appendChild(this.#buildDisabledBadge()) }
@@ -1899,37 +1895,32 @@ class StateManager {
 		})
 	}
 
-	#refreshModRollbackBadge(thisMod, modRec) {
-		if ( thisMod.badgeArray.includes('notmod') || thisMod.badgeArray.includes('savegame') ) { return }
+	async refreshModVersionBadges() {
+		const payload = this.track.lastPayload
+		const mods = Object.values(this.mods).flatMap((collection) => Object.values(collection))
+		try {
+			const choices = await window.main_IPC.modVersionAvailability(mods.map(({ raw }) => raw.colUUID))
+			if ( this.track.lastPayload !== payload ) { return }
 
-		const cacheKey = `${thisMod.currentCollection}::${thisMod.fileDetail.shortName}`
-		if ( !this.rollbackCheckCache.has(cacheKey) ) {
-			this.rollbackCheckCache.set(cacheKey, window.main_IPC.hasRollbackBackup({
-				collectionKey : thisMod.currentCollection,
-				modName       : thisMod.fileDetail.shortName,
-			}).catch((err) => {
-				window.log.warning('rollback-check', thisMod.fileDetail.shortName, err.message)
-				return false
-			}))
-		}
-
-		this.rollbackCheckCache.get(cacheKey).then((hasRollback) => {
-			const hadRollback = modRec.filters.has('rollback_available')
-
-			modRec.rollbackCheck.hasRollback = hasRollback
-			modRec.rollbackCheck.isComplete  = true
-
-			if ( hasRollback ) {
-				modRec.filters.add('rollback_available')
-				this.searchTagList.add('rollback_available')
-			} else {
-				modRec.filters.delete('rollback_available')
+			let rollbackChanged = false
+			for ( const mod of mods ) {
+				const next = choices[mod.raw.colUUID] ?? null
+				if ( mod.versionChoices?.older === next?.older && mod.versionChoices?.newer === next?.newer ) { continue }
+				mod.versionChoices = next
+				const hasOlder = next?.older === true
+				rollbackChanged ||= mod.filters.has('rollback_available') !== hasOlder
+				if ( hasOlder ) {
+					mod.filters.add('rollback_available')
+					this.searchTagList.add('rollback_available')
+				} else {
+					mod.filters.delete('rollback_available')
+				}
+				this.#applyModRollbackBadge(mod)
 			}
-
-			this.#applyModRollbackBadge(modRec)
-
-			if ( hadRollback !== hasRollback ) { this.#scheduleBackgroundDisplayRefresh('rollbackCheck', 'rollback_available') }
-		})
+			if ( rollbackChanged ) { this.#scheduleBackgroundDisplayRefresh('rollbackCheck', 'rollback_available') }
+		} catch (err) {
+			window.log.warning('rollback-check', 'Could not load available versions', err.message)
+		}
 	}
 
 	#refreshModUpdateBadge(thisMod, modRec) {
@@ -1988,12 +1979,12 @@ class StateManager {
 		const badgeContain = modRec.node.querySelector('.issue_badges')
 		if ( badgeContain === null ) { return }
 
-		const oldBadge = badgeContain.querySelector('.badge-mod-rollback_available')
+		const oldBadge = badgeContain.querySelector('.badge-mod-rollback_available, .badge-mod-vault_update')
 		if ( oldBadge !== null ) { oldBadge.remove() }
 
-		if ( !modRec.rollbackCheck.hasRollback ) { return }
+		if ( modRec.versionChoices === null ) { return }
 
-		badgeContain.appendChild(this.#buildRollbackBadge())
+		badgeContain.appendChild(this.#buildRollbackBadge(modRec.raw, modRec.versionChoices.older))
 	}
 
 	#buildGitHubUpdateBadge() {
@@ -2004,11 +1995,48 @@ class StateManager {
 		return badgeNode
 	}
 
-	#buildRollbackBadge() {
-		const badgeNode = document.createElement('span')
-		badgeNode.classList.add('badge', 'border', 'border-2', 'text-bg-info', 'border-info', 'badge-mod-rollback_available')
-		badgeNode.title = 'A backup is available for rollback'
-		badgeNode.textContent = 'rollback'
+	#buildIssueReportBadge(badge, mod) {
+		const button = document.createElement('button')
+		button.type = 'button'
+		button.classList.add('badge', 'border', 'border-2', `badge-mod-${badge.name}`, ...badge.class)
+		button.textContent = this.track.lastPayload?.badgeL10n?.[badge.name] ?? (badge.name === 'broken' ? 'broken' : 'issue')
+		button.title = 'Show the issues found for this mod'
+		button.setAttribute('aria-haspopup', 'dialog')
+		button.addEventListener('click', (event) => {
+			event.stopPropagation()
+			const collection = this.track.lastPayload?.modList?.[mod.currentCollection]
+			const missingDependencies = collection?.dependSet instanceof Set ? this.#missingDependenciesForMod(collection, mod) : []
+			const bindingConflicts = this.track.lastPayload?.bindConflict?.[mod.currentCollection]?.[mod.fileDetail.shortName] ?? {}
+			const modTitle = this.doL10N(mod.l10n.title)
+			void window.showModIssueReport({
+				bindingConflicts,
+				missingDependencies,
+				mod,
+				title : modTitle === '--' ? mod.fileDetail.shortName : DATA.unescapeText(modTitle),
+			}, button)
+		})
+		button.addEventListener('dblclick', (event) => { event.stopPropagation() })
+		return button
+	}
+
+	#buildRollbackBadge(mod = null, hasOlder = true) {
+		const badgeNode = document.createElement(mod === null ? 'span' : 'button')
+		const style = hasOlder ? ['text-bg-info', 'border-info', 'badge-mod-rollback_available'] :
+			['text-bg-success', 'border-success', 'badge-mod-vault_update']
+		badgeNode.classList.add('badge', 'border', 'border-2', ...style)
+		badgeNode.title = hasOlder ? 'An older backup is available for rollback' : 'A newer version is available in the Vault'
+		badgeNode.textContent = hasOlder ? 'rollback' : 'Vault update'
+		if ( mod !== null ) {
+			badgeNode.type = 'button'
+			badgeNode.title = 'Choose a version to install or restore'
+			badgeNode.setAttribute('aria-haspopup', 'dialog')
+			badgeNode.addEventListener('click', (event) => {
+				event.stopPropagation()
+				const modTitle = this.doL10N(mod.l10n.title)
+				void window.showRollbackPicker(mod.colUUID, modTitle === '--' ? mod.fileDetail.shortName : DATA.unescapeText(modTitle), badgeNode)
+			})
+			badgeNode.addEventListener('dblclick', (event) => { event.stopPropagation() })
+		}
 		return badgeNode
 	}
 

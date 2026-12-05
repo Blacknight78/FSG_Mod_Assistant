@@ -272,12 +272,12 @@ async function rollbackHistoryEntry(entry, button) {
 	button.disabled = true
 	setStatus(plainLabel('history_rollback_restoring'), 'warning')
 
-	const result = await window.history_IPC.rollbackEntry(entry)
-	if ( result.ok ) {
-		setStatus(plainLabel('history_rollback_restored'), 'success')
+	const result = await window.OperationProgress.runRollback(() => window.history_IPC.rollbackEntry(entry))
+	if ( result?.ok ) {
 		await reloadHistory()
+		setStatus(result.refreshWarning ?? plainLabel('history_rollback_restored'), result.refreshWarning ? 'warning' : 'success')
 	} else {
-		setStatus(`${plainLabel('history_rollback_failed')} ${result.error}`, 'danger')
+		if ( result !== null ) { setStatus(`${plainLabel('history_rollback_failed')} ${result?.error ?? ''}`, 'danger') }
 		button.disabled = false
 	}
 }
@@ -548,6 +548,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 		MA.byId(inputID).addEventListener('input', renderFilteredHistory)
 	}
 	window.history_IPC.receive('history:mode', (mode) => { setHistoryMode(mode) })
+	window.history_IPC.receive('update:rollbackProgress', window.OperationProgress.rollbackStage)
 
 	await loadCollections()
 	await reloadHistory()

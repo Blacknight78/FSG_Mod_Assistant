@@ -62,7 +62,7 @@ const pageAPI = {
 			sendBase    : (pageObject)   => ipcRenderer.send('dispatch:basegame', pageObject),
 			sendCompare : (compareArray) => ipcRenderer.send('dispatch:compare', compareArray),
 		},
-		validAsync : new Set(['settings:sourceChanged']),
+		validAsync : new Set(['settings:sourceChanged', 'update:rollbackProgress']),
 	},
 	'find' : {
 		functions : {
@@ -96,7 +96,7 @@ const pageAPI = {
 			recentChanges : (payload) => ipcRenderer.invoke('backups:recentChanges', payload),
 			rollbackEntry : (entry) => ipcRenderer.invoke('history:rollbackEntry', entry),
 		},
-		validAsync : new Set(['history:mode']),
+		validAsync : new Set(['history:mode', 'update:rollbackProgress']),
 	},
 	'importjson' : {
 		functions : {
@@ -178,7 +178,9 @@ const pageAPI = {
 			findModContext    : (data) => ipcRenderer.send('context:find', data),
 			findSelect        : (id, txt) => ipcRenderer.send('select:withText', id, txt),
 			getGitHub         : (url) => ipcRenderer.invoke('settings:site:githubLatest', url),
-			hasRollbackBackup : (update) => ipcRenderer.invoke('update:hasRollbackBackup', update),
+			modVersionAvailability : (modIDs) => ipcRenderer.invoke('main:modVersionAvailability', modIDs),
+			rollbackChoices   : (modID) => ipcRenderer.invoke('main:rollbackChoices', modID),
+			restoreRollbackChoice : (update) => ipcRenderer.invoke('main:restoreRollbackChoice', update),
 			openReleasePage   : () => { ipcRenderer.send('main:openReleasePage') },
 			performance       : (message) => { ipcRenderer.send('debug:log', 'info', 'performance', message) },
 			startFarmSim      : () => { ipcRenderer.send('dispatch:game') },
@@ -249,6 +251,7 @@ const pageAPI = {
 			'app:confirmRequest',
 			'app:notice',
 			'mods:list',
+			'update:rollbackProgress',
 			'mods:site',
 			'select:list',
 			'select:withText',
@@ -336,6 +339,7 @@ const pageAPI = {
 			downloadApplySelected : (downloads) => ipcRenderer.invoke('update:downloadApplySelected', downloads),
 			get              : ()    => ipcRenderer.invoke('update:list'),
 			getGitHub        : (url, force = false) => ipcRenderer.invoke('settings:site:githubLatest', url, force),
+			getItch          : (url, modName, force = false) => ipcRenderer.invoke('update:itchLatest', url, modName, force),
 			getModHub        : (modHubID, force = false) => ipcRenderer.invoke('settings:site:modHubLatest', modHubID, force),
 			getSourceInfo    : (url) => ipcRenderer.invoke('settings:site:sourceInfo', url),
 			hasRollbackBackup : (update) => ipcRenderer.invoke('update:hasRollbackBackup', update),
@@ -344,7 +348,7 @@ const pageAPI = {
 			rollbackEntry    : (entry) => ipcRenderer.invoke('update:rollbackEntry', entry),
 			vaultAvailability : (updates) => ipcRenderer.invoke('update:vaultAvailability', updates),
 		},
-		validAsync : new Set(['mods:list']),
+		validAsync : new Set(['mods:list', 'update:applyProgress']),
 	},
 	'vault_update' : {
 		functions : {
@@ -352,6 +356,7 @@ const pageAPI = {
 			downloadToVaultSelected : (downloads) => ipcRenderer.invoke('vault:updateDownloadSelected', downloads),
 			prepareCollectionsForUpdateScan : () => ipcRenderer.invoke('vault:prepareCollectionsForUpdateScan'),
 			getGitHub : (url, force = false) => ipcRenderer.invoke('settings:site:githubLatest', url, force),
+			getItch : (url, modName, force = false) => ipcRenderer.invoke('update:itchLatest', url, modName, force),
 			getModHub : (modHubID, force = false) => ipcRenderer.invoke('settings:site:modHubLatest', modHubID, force),
 			getModHubCatalogue : (modHubIDs) => ipcRenderer.invoke('vault:updateModHubCatalogue', modHubIDs),
 			getSourceInfo : (url) => ipcRenderer.invoke('settings:site:sourceInfo', url),

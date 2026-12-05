@@ -20,6 +20,7 @@
 
 	<script src="inc/bootstrap.bundle.min.js"></script>
 	<script src="renderJS/util/util_lib.js"></script>
+	<script src="renderJS/operation_progress.js"></script>
 	<script src="renderJS/main_ui.js"></script>
 	<script src="renderJS/main_ui_lib.js"></script>
 	<script src="renderJS/main_find_panel.js"></script>
@@ -125,6 +126,7 @@
 			text-decoration : underline;
 		}
 		.app-confirm-message {
+			overflow-wrap: anywhere;
 			white-space: pre-wrap;
 		}
 		.main-app-shell {
@@ -1268,7 +1270,7 @@
 	</div>
 
 	<!-- MARK: app confirmation modal -->
-	<div class="modal" id="app_confirm_modal" tabindex="-1" aria-labelledby="appConfirmTitle">
+	<div class="modal" id="app_confirm_modal" tabindex="-1" aria-labelledby="appConfirmTitle" aria-describedby="appConfirmSubtitle appConfirmMessage">
 		<div class="modal-dialog modal-dialog-centered modal-lg">
 			<div class="modal-content">
 				<div class="modal-header">
@@ -1289,6 +1291,47 @@
 		</div>
 	</div>
 
+
+	<div class="modal" id="mod_issue_report_modal" tabindex="-1" aria-labelledby="modIssueReportTitle" aria-describedby="modIssueReportMod">
+		<div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+			<div class="modal-content">
+				<div class="modal-header">
+					<h2 class="h5 modal-title" id="modIssueReportTitle">Mod issue report</h2>
+					<button class="btn-close" type="button" data-bs-dismiss="modal" aria-label="Close"></button>
+				</div>
+				<div class="modal-body">
+					<div class="fw-semibold text-break" id="modIssueReportMod"></div>
+					<div class="small text-body-secondary text-break mb-3" id="modIssueReportFile"></div>
+					<div id="modIssueReportFindings" aria-live="polite"></div>
+				</div>
+				<div class="modal-footer">
+					<button class="btn btn-secondary" type="button" data-bs-dismiss="modal">Close</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<div class="modal" id="rollback_picker_modal" tabindex="-1" aria-labelledby="rollbackPickerTitle" aria-describedby="rollbackPickerMod">
+		<div class="modal-dialog modal-dialog-centered">
+			<form class="modal-content" id="rollbackPickerForm">
+				<div class="modal-header">
+					<h2 class="h5 modal-title" id="rollbackPickerTitle">Choose mod version</h2>
+					<button class="btn-close" type="button" data-bs-dismiss="modal" aria-label="Close"></button>
+				</div>
+				<div class="modal-body">
+					<div class="fw-semibold text-break" id="rollbackPickerMod"></div>
+					<div class="small text-body-secondary mb-3" id="rollbackPickerCurrent"></div>
+					<label class="form-label" for="rollbackPickerVersion">Available version</label>
+					<select class="form-select" id="rollbackPickerVersion" required disabled></select>
+					<div class="small text-body-secondary mt-2" id="rollbackPickerStatus" role="status"></div>
+				</div>
+				<div class="modal-footer">
+					<button class="btn btn-outline-secondary" type="button" data-bs-dismiss="modal">Cancel</button>
+					<button class="btn btn-primary" id="rollbackPickerRestore" type="submit" disabled>Confirm</button>
+				</div>
+			</form>
+		</div>
+	</div>
 
 	<!-- MARK: app close guard modal -->
 	<div class="modal" id="app_close_guard_modal" tabindex="-1" aria-labelledby="appCloseGuardTitle">

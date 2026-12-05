@@ -96,6 +96,12 @@ async function checkVaultUpdateSource(group, force, catalogueVersions, cachedPag
 		}
 	}
 
+	if ( group.sourceType === 'itch' ) {
+		const remote = await window.vault_update_IPC.getItch(group.sourceURL, group.modName, force)
+			.catch((err) => ({ error : err.message, ok : false }))
+		return { catalogueDetailLookup : false, remote }
+	}
+
 	const remote = await (group.sourceType === 'modhub'
 		? window.vault_update_IPC.getModHub(group.modHubID, force)
 		: window.vault_update_IPC.getGitHub(group.sourceURL, force))
@@ -105,6 +111,7 @@ async function checkVaultUpdateSource(group, force, catalogueVersions, cachedPag
 const {
 	applyVaultReviewState,
 	candidateStateCounts,
+	canStoreVaultUpdate,
 	candidateGroupKey,
 	candidateUpdateState,
 	compareCatalogueVersion,
@@ -236,6 +243,16 @@ function setFilterMatchMode(name, value) {
 	if ( input !== null ) { input.checked = true }
 }
 
+function selectedUpdateSources() {
+	return [...document.querySelectorAll('.vault-update-source-filter:checked')].map((filter) => filter.value)
+}
+
+function setUpdateSourceFilters(sources) {
+	for ( const filter of document.querySelectorAll('.vault-update-source-filter') ) {
+		filter.checked = !Array.isArray(sources) || sources.includes(filter.value)
+	}
+}
+
 function currentProfileSettings() {
 	return {
 		autoTagMode : filterMatchMode('vaultUpdateAutoTagMode'),
@@ -247,6 +264,7 @@ function currentProfileSettings() {
 		needsReviewOnly : byID('vaultNeedsReviewOnly')?.checked === true,
 		reviewReasons : selectedReviewReasons(),
 		sortMode : byID('vaultUpdateSortFilter')?.value ?? 'name-asc',
+		sources : selectedUpdateSources(),
 		stateFilter : byID('vaultUpdateStateFilter')?.value ?? '',
 	}
 }
@@ -305,7 +323,9 @@ function applyUpdateProfile(name) {
 	setFilterMatchMode('vaultUpdateCustomTagMode', profile.customTagMode)
 	setFilterMatchMode('vaultUpdateAutoTagMode', profile.autoTagMode)
 	if ( byID('vaultUpdateCollectionFilter') !== null ) { byID('vaultUpdateCollectionFilter').value = profile.collection ?? '' }
-	if ( byID('vaultUpdateSortFilter') !== null ) { byID('vaultUpdateSortFilter').value = profile.sortMode ?? 'name-asc' }
+	const sortFilter = byID('vaultUpdateSortFilter')
+	sortFilter.value = Object.hasOwn(UPDATE_CANDIDATE_SORTERS, profile.sortMode) ? profile.sortMode : 'name-asc'
+	setUpdateSourceFilters(profile.sources)
 	byID('vaultIncludeIgnoredUpdates').checked = profile.includeIgnored === true
 	pendingProfileReviewFilters = profile
 	updateProfileControls()
@@ -352,6 +372,7 @@ function clearVaultUpdateFilters() {
 	byID('vaultUpdateCollectionFilter').value = ''
 	byID('vaultUpdateSortFilter').value = 'name-asc'
 	byID('vaultUpdateStateFilter').value = ''
+	setUpdateSourceFilters()
 	byID('vaultUpdateSearch').value = ''
 	byID('vaultIncludeIgnoredUpdates').checked = false
 	byID('vaultNeedsReviewOnly').checked = false
@@ -370,7 +391,10 @@ function visibleCandidates() {
 	const stateFilter = byID('vaultUpdateStateFilter')?.value ?? ''
 	const searchText = byID('vaultUpdateSearch')?.value.trim().toLocaleLowerCase() ?? ''
 	const selectedReasons = selectedReviewReasons()
+	const sources = new Set(selectedUpdateSources())
 	return candidates.filter((candidate) => {
+		const source = ['modhub', 'github', 'itch'].includes(candidate.sourceType) ? candidate.sourceType : 'other'
+		if ( !sources.has(source) ) { return false }
 		if ( searchText !== '' && !candidateSearchText(candidate).includes(searchText) ) { return false }
 		if ( stateFilter !== '' && candidateUpdateState(candidate) !== stateFilter ) { return false }
 		if ( needsReviewOnly ) {
@@ -406,7 +430,7 @@ function syncSelectionCheckboxes() {
 	for ( const checkbox of document.querySelectorAll('.vault-update-select-checkbox') ) {
 		checkbox.checked = selectedKeys.has(checkbox.dataset.candidateKey ?? '')
 		const candidate = candidates.find((item) => item.key === checkbox.dataset.candidateKey)
-		checkbox.disabled = isBusy || candidate?.isModHubPrefab === true
+		checkbox.disabled = isBusy || (candidate?.isModHubPrefab === true || Boolean(candidate?.manualReason))
 	}
 }
 
@@ -420,7 +444,13 @@ function applyNeedsReviewFilter() {
 	for ( const card of document.querySelectorAll('.vault-update-card') ) {
 		card.classList.toggle('d-none', !visibleKeys.has(card.dataset.candidateKey ?? ''))
 	}
-	byID('vaultUpdateSearchNoMatches').classList.toggle('d-none', candidates.length === 0 || visibleKeys.size !== 0)
+	const showOther = byID('vaultSourceOther').checked
+	byID('vaultUpdateOtherSourceCount').classList.toggle('d-none', !showOther)
+	const noMatches = byID('vaultUpdateSearchNoMatches')
+	noMatches.classList.toggle('d-none', candidates.length === 0 || visibleKeys.size !== 0)
+	noMatches.textContent = showOther && noSourceRecords.length !== 0
+		? 'No updates match these filters. Use Review above to see mods with other sources.'
+		: 'No updates match these filters.'
 	updateSelectionText()
 }
 
@@ -584,6 +614,7 @@ function setCandidateCounts({
 	byID('vaultUpdateFilteredCandidates').textContent = filteredCandidates.toString()
 	byID('vaultUpdateFilterSkipped').textContent = filterSkipped.toString()
 	byID('vaultUpdateNoSourceSkipped').textContent = noSourceSkipped.toString()
+	byID('vaultUpdateOtherSourceCount').classList.toggle('d-none', !byID('vaultSourceOther').checked)
 	const reviewButton = byID('vaultUpdateReviewNoSource')
 	if ( reviewButton !== null ) {
 		reviewButton.disabled = isBusy || noSourceSkipped === 0
@@ -1066,7 +1097,7 @@ async function updateNoSourceEditorHint(sourceURL) {
 	}
 	try {
 		const sourceInfo = await window.vault_update_IPC.getSourceInfo(cleanSourceURL)
-		const supported = sourceInfo?.type === 'github' || sourceInfo?.type === 'modhub'
+		const supported = ['github', 'modhub', 'itch'].includes(sourceInfo?.type)
 		hint.className = `small mt-2 ${supported ? 'text-success' : 'text-warning'}`
 		hint.textContent = supported
 			? `${sourceInfo.label} source saved here can be checked by the Vault updater.`
@@ -1143,7 +1174,7 @@ async function saveNoSourceURL(sourceURL) {
 		if ( localSourceSaveModName === record.modName ) { localSourceSaveModName = null }
 	}, 2000)
 	const sourceInfo = result.sourceInfo ?? {}
-	const supported = sourceInfo.type === 'github' || sourceInfo.type === 'modhub'
+	const supported = ['github', 'modhub', 'itch'].includes(sourceInfo.type)
 	const feedbackKind = supported || result.sourceURL === '' ? 'success' : 'warning'
 	const feedbackMessage = result.sourceURL === ''
 		? `Source URL cleared for ${result.modName}.`
@@ -1282,7 +1313,7 @@ function cardFor(candidate) {
 	check.className = 'form-check-input m-0 vault-update-select-checkbox'
 	check.dataset.candidateKey = candidate.key
 	check.checked = selectedKeys.has(candidate.key)
-	check.disabled = isBusy || candidate.isModHubPrefab === true
+	check.disabled = isBusy || candidate.isModHubPrefab === true || Boolean(candidate.manualReason)
 	check.addEventListener('change', () => {
 		if ( check.checked ) { selectedKeys.add(candidate.key) } else { selectedKeys.delete(candidate.key) }
 		updateSelectionText()
@@ -1363,21 +1394,22 @@ function cardFor(candidate) {
 	updateStatus.textContent = candidate.isModHubPrefab
 		? 'This is a prefab asset for map makers, not a playable mod. Its ZIP has no modDesc version, so the updater cannot compare, install, or update it automatically.'
 		: candidate.packageMismatch === null
-			? 'Update may be available'
+			? candidate.manualReason ?? candidate.manualDownloadReason ?? 'Update available'
 			: packageMismatchMessage(candidate.packageMismatch, candidate.remoteVersion)
 	actionColumn.append(updateStatus)
 
 	const availability = document.createElement('div')
 	availability.className = 'small mb-3'
-	addBadge(availability, candidate.isModHubPrefab ? 'Prefab download on ModHub' : candidate.downloadURL ? 'ZIP download available' : 'Manual download only', candidate.downloadURL ? 'text-bg-success me-2' : 'text-bg-secondary me-2')
-	if ( candidate.downloadURL ) {
+	const canDownload = canStoreVaultUpdate(candidate)
+	addBadge(availability, candidate.isModHubPrefab ? 'Prefab download on ModHub' : canDownload ? 'ZIP download available' : 'Manual download only', canDownload ? 'text-bg-success me-2' : 'text-bg-secondary me-2')
+	if ( canDownload ) {
 		availability.append(document.createTextNode(candidate.assetName ?? candidate.fileName))
 	}
 	actionColumn.append(availability)
 
 	const openButton = document.createElement('button')
 	openButton.className = 'btn btn-primary w-100'
-	openButton.textContent = candidate.isModHubPrefab ? 'Open ModHub page' : 'Open Web Page'
+	openButton.textContent = candidate.isModHubPrefab ? 'Open ModHub page' : candidate.sourceType === 'itch' ? 'Open on itch.io' : 'Open Web Page'
 	openButton.addEventListener('click', () => window.vault_update_IPC.openURL(candidate.pageURL))
 	actionColumn.append(openButton)
 	const ignoreButton = document.createElement('button')
@@ -1388,12 +1420,12 @@ function cardFor(candidate) {
 	ignoreButton.addEventListener('click', () => { void setUpdateIgnored({ modName : candidate.modName }, !candidate.isUpdateIgnored) })
 	actionColumn.append(ignoreButton)
 
-	if ( !candidate.downloadURL ) {
+	if ( !canDownload ) {
 		const help = document.createElement('div')
 		help.className = 'small text-body-secondary mt-3'
 		help.textContent = candidate.isModHubPrefab
 			? 'Prefab assets are kept in the Vault for reference. Open the ModHub page to check the listing and download the asset manually if needed.'
-			: 'This source does not provide a direct ZIP download. Open its web page and add the ZIP to a collection or scan it into the Vault afterwards.'
+			: 'Open the source page to download the ZIP manually, then import it into the Vault.'
 		body.append(help)
 	}
 
@@ -1404,7 +1436,7 @@ function setAllSelections(selected) {
 	const visibleKeys = new Set(visibleCandidates().map((candidate) => candidate.key))
 	if ( selected ) {
 		for ( const candidate of visibleCandidates() ) {
-			if ( !candidate.isModHubPrefab ) { selectedKeys.add(candidate.key) }
+			if ( !candidate.isModHubPrefab && !candidate.manualReason ) { selectedKeys.add(candidate.key) }
 		}
 	} else {
 		selectedKeys = new Set([...selectedKeys].filter((key) => !visibleKeys.has(key)))
@@ -1429,7 +1461,7 @@ function updateSelectionText() {
 	const selected = selectedCandidates()
 	const visibleCount = visible.length
 	const selectedCount = selected.length
-	const selectedDownloadableCount = selected.filter((candidate) => candidate.downloadURL).length
+	const selectedDownloadableCount = selected.filter((candidate) => canStoreVaultUpdate(candidate)).length
 	const selectedStateCounts = candidateStateCounts(selected)
 	const stateSummary = byID('vaultUpdateStateSummary')
 
@@ -1472,8 +1504,11 @@ function renderCandidates(skipped = lastSkippedCount) {
 	}
 
 	applyNeedsReviewFilter()
-	const reviewCount = candidates.filter((candidate) => candidate.needsReview).length
-	setStatus(`${candidates.length} Vault update(s) found.${reviewCount === 0 ? '' : ` ${reviewCount} need review.`}${skipped > 0 ? ` ${skipped} item(s) skipped because they have no supported update source.` : ''}`, candidates.length !== 0 ? 'warning' : 'success')
+	const updates = candidates.filter((candidate) => !candidate.manualReason)
+	const reviewCount = updates.filter((candidate) => candidate.needsReview).length
+	const manualChecks = candidates.length - updates.length
+	const manualText = manualChecks === 0 ? '' : ` ${manualChecks} itch.io source(s) need a manual check.`
+	setStatus(`${updates.length} Vault update(s) found.${reviewCount === 0 ? '' : ` ${reviewCount} need review.`}${manualText}${skipped > 0 ? ` ${skipped} item(s) skipped because they have no supported update source.` : ''}`, candidates.length !== 0 ? 'warning' : 'success')
 	updateSelectionText()
 }
 
@@ -1622,7 +1657,7 @@ function removeStoredCandidates(storedResults) {
 	if ( storedKeys.size === 0 ) { return }
 	candidates = candidates.filter((candidate) => !storedKeys.has(candidate.key))
 	selectedKeys = new Set([...selectedKeys].filter((key) => !storedKeys.has(key)))
-	renderCandidates(0)
+	renderCandidates(lastSkippedCount)
 }
 
 async function mapWithConcurrency(items, concurrency, worker) {
@@ -1672,6 +1707,15 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 		const vaultEntries = Array.isArray(vault.entries)
 			? vault.entries
 			: (Array.isArray(vault.records) ? vault.records : [])
+		const vaultVersionsByMod = new Map()
+		for ( const record of vaultEntries ) {
+			if ( record.fileExists === false ) { continue }
+			const names = new Set([...(record.modNames ?? []), record.fileName].map((name) => vaultTagKey(canonicalVaultModName(name))))
+			for ( const name of names ) {
+				if ( !vaultVersionsByMod.has(name) ) { vaultVersionsByMod.set(name, []) }
+				vaultVersionsByMod.get(name).push(...(record.versions ?? []))
+			}
+		}
 		fillTagFilter(vault.tags ?? {})
 		fillAutoTagFilter(vaultEntries)
 		fillCollectionFilter(vaultEntries)
@@ -1746,6 +1790,9 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 		}
 
 		const sourceGroups = [...groups.values()]
+		for ( const group of sourceGroups ) {
+			if ( group.sourceType === 'itch' ) { group.localVersions = vaultVersionsByMod.get(vaultTagKey(group.modName)) ?? [] }
+		}
 		setCandidateCounts({
 			filteredCandidates : sourceGroups.length,
 			filterSkipped : ignoredSkipped + tagSkipped + collectionSkipped,
@@ -1762,7 +1809,7 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 		let checked = 0
 		let active = 0
 		byID('vaultUpdateTaskMessage').textContent = `Checking ${sourceGroups.length} update sources. This window will show progress and estimated time remaining.`
-		const sources = Object.fromEntries(['modhub', 'github'].map((source) => [source, {
+		const sources = Object.fromEntries(['modhub', 'github', 'itch'].map((source) => [source, {
 			cacheHits : 0, catalogueDetailFailures : 0, catalogueDetailLookups : 0, catalogueMatches : 0, failures : 0, fresh : 0, freshMS : 0,
 			http403or429 : 0, httpErrors : 0, maxMS : 0, parseMS : 0, requestMS : 0, requests : 0, requestTimeouts : 0, shared : 0, timeouts : 0,
 		}]))
@@ -1844,10 +1891,11 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 		}
 		const reportRows = sourceGroups.map((group, index) => {
 			const remote = remoteResults[index]?.remote
-			const status = group.isModHubPrefab ? 'Manual check only' : remote === undefined ? 'Not checked' : remote.ok !== true ? 'Failed' : compareVersions(remote.version, newestVersion(group.localVersions)) > 0 ? 'Update available' : 'No newer version'
+			const decision = vaultRemoteDecision(group, remote)
+			const status = group.isModHubPrefab ? 'Manual check only' : remote === undefined ? 'Not checked' : decision.manualReason ? 'Manual check only' : remote.ok !== true ? 'Failed' : decision.available ? 'Update available' : 'Up to date'
 			const detail = group.isModHubPrefab
 				? 'ModHub identifies this as a prefab asset for map makers. It is not a playable mod and cannot be version-checked or updated automatically.'
-				: remote === undefined ? 'Scan stopped before this check.' : remote.ok !== true ? window.UpdateRunReport.error(remote.error) : `Local: ${group.localVersions.join(', ')}; online: ${remote.version}${remote.detailsUnavailable ? ` (ModHub page details unavailable: ${remote.detailError})` : ''}`
+				: remote === undefined ? 'Scan stopped before this check.' : decision.manualReason ? window.UpdateRunReport.error(decision.manualReason) : remote.ok !== true ? window.UpdateRunReport.error(remote.error) : `Local: ${group.localVersions.join(', ')}; online: ${remote.version}${remote.detailsUnavailable ? ` (ModHub page details unavailable: ${remote.detailError})` : ''}`
 			return { detail, name : group.modName, source : group.sourceType, status }
 		})
 		if ( collectionRefreshResult?.changed === true ) {
@@ -1910,7 +1958,7 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 				continue
 			}
 			const decision = vaultRemoteDecision(group, remote)
-			if ( !decision.available ) { continue }
+			if ( !decision.available && !decision.manualReason ) { continue }
 			const candidate = {
 				assetName     : remote.assetName ?? group.fileName,
 				autoTags      : group.autoTags,
@@ -1921,18 +1969,22 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 				isUpdateIgnored : hasIgnoreUpdateTag(group.tags),
 				key           : group.key,
 				localVersion  : decision.localVersion,
+				manualDownloadReason : remote.manualDownloadReason ?? null,
+				manualReason  : decision.manualReason ?? null,
 				modHubID      : group.modHubID,
 				modHubReleased : remote.released ?? null,
 				modHubScreenshots : Array.isArray(remote.screenshots) ? remote.screenshots : [],
 				modIcon       : group.modIcon,
 				modName       : group.modName,
 				pageURL       : remote.url ?? group.sourceURL,
-				remoteVersion : remote.version,
+				remoteVersion : remote.version ?? 'unknown',
 				sourceType    : group.sourceType,
 				sourceURL     : group.sourceURL,
 				tags          : group.tags,
 				totalSize     : group.totalSize,
 				updatedTime   : group.updatedTime,
+				vaultHash     : group.hashes[0] ?? null,
+				verifiedItchZIP : group.sourceType === 'itch' && decision.available && !remote.manualDownloadReason,
 			}
 			applyPackageMismatchState(candidate)
 			updateCandidateReviewState(candidate)
@@ -1955,8 +2007,10 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 			const ignoredText = ignoredSkipped === 0 ? '' : ` ${ignoredSkipped} item(s) hidden by Ignore Updates.`
 			const tagText = tagSkipped + collectionSkipped === 0 ? '' : ` ${tagSkipped + collectionSkipped} Vault item(s) skipped by filter.`
 			const failedChecks = sources.modhub.failures + sources.github.failures
-			const failureText = failedChecks === 0 ? '' : ` ${failedChecks} source checks failed; update results are incomplete. Run another scan after 5 minutes to retry temporary failures.`
-			setStatus(`${candidates.length} Vault update(s) found${filterText}.${ignoredText}${tagText}${skipped > 0 ? ` ${skipped} matching item(s) skipped because they have no supported update source.` : ''}${failureText}`, candidates.length !== 0 || failedChecks !== 0 ? 'warning' : 'success')
+			const failureText = failedChecks === 0 ? '' : ` ${failedChecks} source checks failed. Run another scan after 5 minutes to retry temporary failures.`
+			const manualChecks = candidates.filter((candidate) => candidate.manualReason).length
+			const manualText = manualChecks === 0 ? '' : ` ${manualChecks} itch.io source(s) need a manual check.`
+			setStatus(`${candidates.length - manualChecks} Vault update(s) found${filterText}.${ignoredText}${tagText}${skipped > 0 ? ` ${skipped} matching item(s) skipped because they have no supported update source.` : ''}${manualText}${failureText}`, candidates.length !== 0 || failedChecks !== 0 ? 'warning' : 'success')
 		}
 		void window.vault_update_IPC.logPerformance({
 			candidates : candidates.length,
@@ -1966,7 +2020,7 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 			skipped : skipped + tagSkipped + ignoredSkipped + collectionSkipped,
 			sources,
 		})
-		if ( !wasStopped ) { window.taskCompletion.play({ failed : sources.modhub.failures + sources.github.failures }) }
+		if ( !wasStopped ) { window.taskCompletion.play({ failed : sources.modhub.failures + sources.github.failures + sources.itch.failures }) }
 	} catch (err) {
 		setStatus(`Vault update check failed: ${err.message}`, 'danger')
 		window.UpdateRunReport.show('vaultUpdateStatus', 'Vault check report', [{ name : 'Scan', status : 'Failed', detail : err.message }])
@@ -1982,8 +2036,8 @@ async function loadCandidates(force = false, runRemoteChecks = false) {
 }
 
 async function downloadSelected() {
-	const downloadableCandidates = candidates
-		.filter((candidate) => selectedKeys.has(candidate.key) && candidate.downloadURL)
+	const selected = selectedCandidates()
+	const downloadableCandidates = selected.filter((candidate) => canStoreVaultUpdate(candidate))
 	const downloads = downloadableCandidates
 		.map((candidate) => ({
 			candidateKey : candidate.key,
@@ -1996,12 +2050,12 @@ async function downloadSelected() {
 			sourceType : candidate.sourceType,
 			sourceURL  : candidate.sourceURL,
 			url        : candidate.downloadURL,
+			vaultHash  : candidate.vaultHash,
 			version    : candidate.remoteVersion,
 		}))
 
 	if ( downloads.length === 0 ) { return }
-	const manualCount = selectedKeys.size - downloads.length
-	let refreshAfterDownload = false
+	const manualCount = selected.length - downloads.length
 	setBusy(true, 'Saving update(s) to Vault...')
 	showUpdaterProgress('Saving updates to the Vault', `Downloading and checking ${downloads.length} selected mod file${downloads.length === 1 ? '' : 's'}.`, downloads.length)
 	updateUpdaterProgress({ current : 0, phase : 'downloading', total : downloads.length })
@@ -2021,8 +2075,7 @@ async function downloadSelected() {
 			setStatus(`Vault download completed with issues: ${result?.error ?? 'one or more downloads failed'}${manualMessage}`, 'danger')
 			return
 		}
-		setStatus(`Stored ${result.count} update(s) in the Vault.${manualMessage} Matching collection updates will reuse these cached ZIPs when available. Use Refresh Vault update checks to rescan all sources.`, 'success')
-		refreshAfterDownload = true
+		setStatus(`Stored ${result.count} update(s) in the Vault.${manualMessage} Use the mod’s Vault update tag to install a stored version in a collection.`, 'success')
 		window.taskCompletion.play(result)
 	} catch (err) {
 		setStatus(`Vault download failed: ${err.message}`, 'danger')
@@ -2031,7 +2084,6 @@ async function downloadSelected() {
 		setBusy(false)
 		hideUpdaterProgress()
 		updateSelectionText()
-		if ( refreshAfterDownload ) { await loadCandidates(false, false) }
 	}
 }
 
@@ -2069,6 +2121,9 @@ window.addEventListener('DOMContentLoaded', () => {
 		if ( byID('vaultNoSourceDialog')?.open ) { reviewNoSourceRecords() }
 	})
 	byID('vaultUpdateStateFilter').addEventListener('change', applyNeedsReviewFilter)
+	for ( const filter of document.querySelectorAll('.vault-update-source-filter') ) {
+		filter.addEventListener('change', applyNeedsReviewFilter)
+	}
 	byID('vaultUpdateSearch').addEventListener('input', applyNeedsReviewFilter)
 	byID('vaultUpdateSearchClear').addEventListener('click', () => {
 		byID('vaultUpdateSearch').value = ''

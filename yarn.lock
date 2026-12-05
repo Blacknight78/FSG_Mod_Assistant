@@ -2948,6 +2948,7 @@ __metadata:
     jsdoc: ^4.0.4
     node-stream-zip: ^1.15.0
     unzip-stream: ^0.3.4
+    yauzl: ^2.10.0
   languageName: unknown
   linkType: soft
 

@@ -62,6 +62,7 @@ class windowState {
 
 		logDetailPerformance('Detail renderer StateManager construction', constructStartedAt, `id=${JSON.stringify(this.modColUUID)}`)
 		window.detail_IPC.receive('settings:sourceChanged', (payload) => this.#handleSourceChanged(payload))
+		window.detail_IPC.receive('update:rollbackProgress', window.OperationProgress.rollbackStage)
 		this.getMod()
 	}
 
@@ -639,6 +640,9 @@ class windowState {
 	}
 
 	#sourceSaveFeedbackMessage(sourceURL, sourceInfo = this.#updateSourceInfo(sourceURL)) {
+		if ( sourceInfo.type === 'itch' ) {
+			return { kind : 'success', message : 'Saved itch.io link. Use Check Collection Updates for mods in a collection.' }
+		}
 		const supported = sourceInfo.type === 'github' || sourceInfo.type === 'modhub'
 		return {
 			kind    : supported || sourceURL === '' ? 'success' : 'warning',
@@ -725,7 +729,10 @@ class windowState {
 			const updatePointer = this.#updatePointer(null, sourceURL, sourceInfo.type)
 			const safeLabel = DATA.escapeSpecial(sourceInfo.label)
 			MA.byIdHTML('github_version', `<em>${safeLabel} source saved</em>`)
-			MA.byIdHTML('update_status', `<span class="text-info">${safeLabel} is a manual download source. Open the web page to check and install updates manually.</span>`)
+			const sourceStatus = sourceInfo.type === 'itch' ?
+				'Use Check Collection Updates to check and install supported itch.io updates via the Vault.' :
+				`${safeLabel} is a manual download source. Open the web page to check and install updates manually.`
+			MA.byIdHTML('update_status', `<span class="text-info">${sourceStatus}</span>`)
 			MA.byId('download_latest_update')?.clsHide()
 			window.detail_IPC.hasRollbackBackup(updatePointer).then((hasRollbackBackup) => {
 				this.#refreshRollbackButton(updatePointer, hasRollbackBackup)
@@ -904,18 +911,11 @@ class windowState {
 				continue
 			}
 
-			row.querySelector('.rollback-version-button').addEventListener('click', async (event) => {
-				const button = event.currentTarget
-				button.disabled = true
-				MA.byIdHTML('update_status', I18N.defer('update_status_rollback_applying', false))
-				const result = await window.detail_IPC.rollbackEntry(entry)
-				if ( result.ok ) {
-					MA.byIdHTML('update_status', `<span class="text-success">${I18N.defer('update_status_rollback_restored', false)}</span>`)
-					this.getMod()
-				} else {
-					button.disabled = false
-					MA.byIdHTML('update_status', `<span class="text-warning">${I18N.defer('update_status_rollback_failed', false)} ${DATA.escapeSpecial(result.error)}</span>`)
-				}
+			row.querySelector('.rollback-version-button').addEventListener('click', (event) => {
+				void this.#restoreBackup(event.currentTarget, () => window.detail_IPC.rollbackEntry({
+					...entry,
+					collectionKey : updatePointer.collectionKey,
+				}))
 			})
 			listDiv.appendChild(row)
 		}
@@ -934,18 +934,17 @@ class windowState {
 		rollbackButton.clsShow(hasRollbackBackup)
 		if ( !hasRollbackBackup ) { return }
 
-		rollbackButton.onclick = async () => {
-			rollbackButton.disabled = true
-			MA.byIdHTML('update_status', I18N.defer('update_status_rollback_applying', false))
-			const result = await window.detail_IPC.rollbackLatest(updatePointer)
-			if ( result.ok ) {
-				MA.byIdHTML('update_status', `<span class="text-success">${I18N.defer('update_status_rollback_restored', false)}</span>`)
-				rollbackButton.clsHide()
-				this.getMod()
-			} else {
-				MA.byIdHTML('update_status', `<span class="text-warning">${I18N.defer('update_status_rollback_failed', false)} ${DATA.escapeSpecial(result.error)}</span>`)
-				rollbackButton.disabled = false
-			}
+		rollbackButton.onclick = () => this.#restoreBackup(rollbackButton, () => window.detail_IPC.rollbackLatest(updatePointer))
+	}
+
+	async #restoreBackup(button, restore) {
+		button.disabled = true
+		const result = await window.OperationProgress.runRollback(restore)
+		if ( result?.ok && !result.refreshWarning ) {
+			this.modColUUID = result.modColUUID ?? this.modColUUID
+			await this.getMod()
+		} else {
+			button.disabled = false
 		}
 	}
 

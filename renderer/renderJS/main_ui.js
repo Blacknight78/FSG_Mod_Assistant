@@ -6,7 +6,7 @@
 
 // Main Window UI
 
-/* global bootstrap, MA, StateManager */
+/* global bootstrap, DATA, MA, StateManager */
 
 const rendererStartupStartedAt = performance.now()
 let pendingModListPayload = null
@@ -190,7 +190,15 @@ MA.byId('vaultScanReportSearch')?.addEventListener('input', () => { visibleVault
 MA.byId('vaultScanReportOutcome')?.addEventListener('change', () => { visibleVaultScanReportRows = 100; renderVaultScanReport() })
 MA.byId('vaultScanReportMore')?.addEventListener('click', () => { visibleVaultScanReportRows += 100; renderVaultScanReport() })
 
+let appConfirmQueue = Promise.resolve()
 window.main_IPC.receive('app:confirmRequest', (payload = {}) => {
+	appConfirmQueue = appConfirmQueue.then(async () => {
+		const confirmed = await showAppConfirm(payload)
+		return window.main_IPC.confirmResponse({ confirmed, id : payload.id })
+	}).catch(() => window.showAppNotice('Could not respond to the confirmation.'))
+})
+
+function showAppConfirm(payload) {
 	const modalNode = MA.byId('app_confirm_modal')
 	const titleNode = MA.byId('appConfirmTitle')
 	const subtitleNode = MA.byId('appConfirmSubtitle')
@@ -198,20 +206,10 @@ window.main_IPC.receive('app:confirmRequest', (payload = {}) => {
 	const okButton = MA.byId('appConfirmOk')
 	const cancelButton = MA.byId('appConfirmCancel')
 	const closeButton = MA.byId('appConfirmClose')
-	if ( modalNode === null || titleNode === null || subtitleNode === null || messageNode === null || okButton === null || cancelButton === null || closeButton === null ) { return }
+	if ( modalNode === null || titleNode === null || subtitleNode === null || messageNode === null || okButton === null || cancelButton === null || closeButton === null ) { return false }
 
-	const requestID = typeof payload.id === 'string' ? payload.id : ''
 	const modal = bootstrap.Modal.getOrCreateInstance(modalNode, { backdrop : 'static' })
-	const respond = async (confirmed) => {
-		okButton.disabled = true
-		cancelButton.disabled = true
-		closeButton.disabled = true
-		try {
-			await window.main_IPC.confirmResponse({ confirmed, id : requestID })
-		} finally {
-			modal.hide()
-		}
-	}
+	let confirmed = false
 
 	titleNode.textContent = payload.title ?? 'Confirm action'
 	subtitleNode.textContent = payload.subtitle ?? 'FSG Mod Assistant'
@@ -220,21 +218,173 @@ window.main_IPC.receive('app:confirmRequest', (payload = {}) => {
 	cancelButton.textContent = payload.cancelText ?? 'Cancel'
 	cancelButton.hidden = payload.hideCancel === true
 	okButton.className = `btn btn-lg ${payload.okClass ?? 'btn-primary'}`
-	okButton.disabled = false
-	cancelButton.disabled = false
-	closeButton.disabled = false
-	okButton.onclick = () => { void respond(true) }
-	cancelButton.onclick = () => { void respond(false) }
-	closeButton.onclick = () => { void respond(false) }
-	modalNode.addEventListener('hidden.bs.modal', () => {
-		okButton.onclick = null
-		cancelButton.onclick = null
-		closeButton.onclick = null
-		cancelButton.hidden = false
-	}, { once : true })
-	modal.show()
-	okButton.focus({ preventScroll : true })
-})
+	okButton.onclick = () => {
+		confirmed = true
+		modal.hide()
+	}
+	return new Promise((resolve) => {
+		modalNode.addEventListener('shown.bs.modal', () => {
+			const defaultButton = payload.focusCancel === true && !cancelButton.hidden ? cancelButton : okButton
+			defaultButton.focus({ preventScroll : true })
+		}, { once : true })
+		modalNode.addEventListener('hidden.bs.modal', () => {
+			okButton.onclick = null
+			cancelButton.hidden = false
+			resolve(confirmed)
+		}, { once : true })
+		modal.show()
+	})
+}
+
+window.main_IPC.receive('update:rollbackProgress', window.OperationProgress.rollbackStage)
+window.addEventListener('focus', () => { void window.state?.refreshModVersionBadges() })
+
+function modIssueFiles(code, fileDetail) {
+	const largeFileTypes = {
+		PERF_DDS_TOO_BIG    : '.dds',
+		PERF_GDM_TOO_BIG    : '.gdm',
+		PERF_I3D_TOO_BIG    : '.i3d.cache',
+		PERF_SHAPES_TOO_BIG : '.shapes',
+		PERF_XML_TOO_BIG    : '.xml',
+	}
+	if ( Object.hasOwn(largeFileTypes, code) ) {
+		return (fileDetail.tooBigFiles ?? []).filter((name) =>
+			typeof name === 'string' && name.toLowerCase().endsWith(largeFileTypes[code]))
+	}
+	if ( code === 'PERF_SPACE_IN_FILE' ) { return fileDetail.spaceFiles ?? [] }
+	if ( code === 'PNG_TEXTURE' ) { return fileDetail.pngTexture ?? [] }
+	if ( code === 'PERF_HAS_EXTRA' ) { return fileDetail.extraFiles ?? [] }
+	return []
+}
+
+async function modIssueFindings(mod, missingDependencies, bindingConflicts) {
+	const codes = [...new Set((mod.issues ?? []).filter((code) => typeof code === 'string' && code !== ''))]
+	const findings = await Promise.all(codes.map(async (code) => {
+		const key = code.toLowerCase()
+		const translated = await window.i18n.get(key).catch(() => null)
+		const description = translated?.entry
+		const details = modIssueFiles(code, mod.fileDetail).filter((value) => typeof value === 'string' && value !== '')
+		if ( code === 'FILE_ERROR_LIKELY_COPY' && typeof mod.fileDetail.copyName === 'string' && mod.fileDetail.copyName !== '' ) {
+			const extension = mod.fileDetail.isFolder ? '' : '.zip'
+			details.push(`Suggested filename: ${mod.fileDetail.copyName}${extension}`)
+		}
+		return {
+			details,
+			message : description && description !== `__${key}__` ?
+				DATA.unescapeText(description) : `The scanner reported ${code}. No description is available for this issue.`,
+		}
+	}))
+	if ( missingDependencies.length !== 0 ) {
+		findings.push({ details : missingDependencies, message : 'Required mods are missing from this collection.' })
+	}
+	for ( const [binding, mods] of Object.entries(bindingConflicts) ) {
+		const keys = (binding.split('--')[1] ?? binding).split(' ')
+			.map((key) => key.replace(/^KEY_/u, '')).join(' + ')
+		findings.push({ details : mods, message : `Possible key binding conflict on ${keys} with these mods.` })
+	}
+	return findings
+}
+
+window.showModIssueReport = async ({ mod, title, missingDependencies, bindingConflicts }, trigger) => {
+	const node = MA.byId('mod_issue_report_modal')
+	if ( node.classList.contains('show') ) { return }
+	const modal = bootstrap.Modal.getOrCreateInstance(node)
+	const list = document.createElement('ul')
+	list.className = 'list-group mb-0'
+	MA.byIdText('modIssueReportMod', title)
+	MA.byIdText('modIssueReportFile', mod.fileDetail.fullPath?.split(/[\\/]/u).at(-1) ?? mod.fileDetail.shortName)
+	const body = document.createElement('div')
+	body.textContent = 'Loading scan findings…'
+	MA.byId('modIssueReportFindings').replaceChildren(body)
+	node.addEventListener('hidden.bs.modal', () => { trigger?.focus() }, { once : true })
+	modal.show(trigger)
+	const findings = await modIssueFindings(mod, missingDependencies, bindingConflicts)
+	if ( !body.isConnected || !node.classList.contains('show') ) { return }
+	for ( const finding of findings ) {
+		const item = document.createElement('li')
+		item.className = 'list-group-item text-break'
+		item.textContent = finding.message
+		if ( finding.details.length !== 0 ) {
+			const details = document.createElement('ul')
+			details.className = 'small text-body-secondary mt-2 mb-0'
+			for ( const value of finding.details ) {
+				const detail = document.createElement('li')
+				detail.textContent = value
+				details.append(detail)
+			}
+			item.append(details)
+		}
+		list.append(item)
+	}
+	if ( findings.length === 0 ) { body.textContent = 'The current scan has no specific findings for this mod.' }
+	else { body.replaceChildren(list) }
+}
+
+window.showRollbackPicker = async (modID, modTitle, trigger) => {
+	const node = MA.byId('rollback_picker_modal')
+	if ( node.classList.contains('show') ) { return }
+	const modal = bootstrap.Modal.getOrCreateInstance(node)
+	const form = MA.byId('rollbackPickerForm')
+	const versions = MA.byId('rollbackPickerVersion')
+	const restore = MA.byId('rollbackPickerRestore')
+	MA.byIdText('rollbackPickerMod', modTitle)
+	MA.byIdText('rollbackPickerCurrent', '')
+	MA.byIdText('rollbackPickerStatus', 'Loading available versions…')
+	versions.replaceChildren(new Option('Choose a version', ''))
+	versions.disabled = true
+	restore.disabled = true
+	restore.textContent = 'Confirm'
+
+	const picker = { open : true, selected : null }
+	const selection = new Promise((resolve) => {
+		versions.onchange = () => {
+			const option = versions.selectedOptions[0]
+			restore.disabled = versions.value === ''
+			restore.textContent = option.dataset.kind === 'update' ? 'Install update' : 'Restore version'
+		}
+		form.onsubmit = (event) => {
+			event.preventDefault()
+			if ( restore.disabled ) { return }
+			picker.selected = { id : versions.value, kind : versions.selectedOptions[0].dataset.kind }
+			modal.hide()
+		}
+		node.addEventListener('hidden.bs.modal', () => {
+			picker.open = false
+			form.onsubmit = null
+			versions.onchange = null
+			trigger?.focus()
+			resolve(picker.selected)
+		}, { once : true })
+		modal.show(trigger)
+	})
+	window.main_IPC.rollbackChoices(modID).then(({ currentVersion, choices }) => {
+		if ( !picker.open ) { return }
+		MA.byIdText('rollbackPickerCurrent', currentVersion ? `Installed version ${currentVersion}` : '')
+		const groups = { rollback : document.createElement('optgroup'), update : document.createElement('optgroup') }
+		groups.rollback.label = 'Older backups'
+		groups.update.label = 'Newer Vault versions'
+		for ( const { id, kind, timestamp, version } of choices ) {
+			const date = timestamp ? new Date(timestamp).toLocaleString() : ''
+			const option = new Option(date ? `Version ${version} (${date})` : `Version ${version}`, id)
+			option.dataset.kind = kind
+			groups[kind].append(option)
+		}
+		for ( const group of Object.values(groups) ) {
+			if ( group.children.length !== 0 ) { versions.append(group) }
+		}
+		versions.disabled = choices.length === 0
+		MA.byIdText('rollbackPickerStatus', choices.length === 0 ? 'There are no other versions available for this mod.' : '')
+	}).catch(() => {
+		if ( picker.open ) { MA.byIdText('rollbackPickerStatus', 'Could not load the available versions. Close this dialog and try again.') }
+	})
+	const selected = await selection
+	if ( selected !== null ) {
+		await window.OperationProgress.runRollback(
+			() => window.main_IPC.restoreRollbackChoice({ modID, id : selected.id }),
+			selected.kind
+		)
+	}
+}
 
 // MARK: Loader Overlay
 window.main_IPC.receive('loading:show',     () => { window.state.loader.show() })
