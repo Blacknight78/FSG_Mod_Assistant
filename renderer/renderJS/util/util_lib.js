@@ -713,6 +713,13 @@ function modManagementActions() {
 			target : 'input',
 		},
 		{
+			buttonClass : 'btn-info',
+			description : 'Find recently released Farming Simulator 25 mods on itch.io.',
+			icon : 'bi-search',
+			label : 'Discover Mods',
+			target : 'discover',
+		},
+		{
 			buttonClass : 'btn-warning',
 			description : 'Check monitored collections and apply available updates.',
 			icon : 'bi-arrow-repeat',

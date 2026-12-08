@@ -29,6 +29,7 @@ const { pipeline } = require('node:stream/promises')
 const StreamZip = require('node-stream-zip')
 const { XMLParser } = require('fast-xml-parser')
 const { checkItchUpdate, itchProjectURL } = require('./lib/itchUpdateCheck.js')
+const { fetchItchDiscoveryFeed, mergeItchDiscoveryListings } = require('./lib/itchModDiscovery.js')
 const remoteCheckDiagnostics = new AsyncLocalStorage()
 const modUpdateDiagnostics = new AsyncLocalStorage()
 const vaultMutationContext = new AsyncLocalStorage()
@@ -1252,6 +1253,7 @@ ipcMain.on('dispatch:vault', () => {
 	attachBackgroundCloseGuard('vault', 'vault:closeBlocked')
 })
 ipcMain.on('dispatch:vault_update', () => { serveIPC.windowLib.createNamedWindow('vault_update') })
+ipcMain.on('dispatch:discover', () => { serveIPC.windowLib.createNamedWindow('discover') })
 ipcMain.on('dispatch:modhub_downloader', () => {
 	serveIPC.windowLib.createNamedWindow('modhub_downloader')
 	setTimeout(() => { attachBackgroundCloseGuard('modhub_downloader', 'modhub-downloader:closeBlocked') }, 250)
@@ -1569,6 +1571,7 @@ function notifySourceURLChanged(modName, sourceURL) {
 		sourceURL  : typeof sourceURL === 'string' ? sourceURL.trim() : '',
 	}
 	serveIPC.windowLib.sendToValidWindow('vault_update', 'settings:sourceChanged', payload)
+	serveIPC.windowLib.sendToValidWindow('discover', 'settings:sourceChanged', payload)
 	for ( const detailWindow of ['detail19', 'detail22', 'detail25'] ) {
 		serveIPC.windowLib.sendToValidWindow(detailWindow, 'settings:sourceChanged', payload)
 	}
@@ -5757,6 +5760,98 @@ function getVaultVersionIndex() {
 	vaultVersionIndex = { pending, revision }
 	return pending
 }
+
+let discoveryStore = null
+let discoveryRefresh = null
+
+function refreshItchDiscovery(store) {
+	discoveryRefresh ??= fetchItchDiscoveryFeed(fetchWithTimeout).then((incoming) => {
+		const previous = store.get('feed', {}).entries ?? []
+		const feed = { entries : mergeItchDiscoveryListings(previous, incoming), refreshedAt : Date.now() }
+		store.set('feed', feed)
+		return feed
+	}).finally(() => { discoveryRefresh = null })
+	return discoveryRefresh
+}
+
+async function discoveryVaultOwnership(entries) {
+	const listed = new Set(entries.map((entry) => entry.url))
+	const owned = new Set()
+	if ( listed.size === 0 ) { return owned }
+	const index = await getVaultVersionIndex()
+	const savedSites = serveIPC.storeSites.store
+	for ( const records of index.values() ) {
+		for ( const record of records ) {
+			const modNames = normalizedVaultModNames([...safeModArray(record.modNames), record.fileName])
+			const saved = modNames.map((name) => savedSites[name]).find((url) => typeof url === 'string' && url.trim() !== '')
+			const project = itchProjectURL(saved ?? record.sourceURL)
+			if ( listed.has(project) && !owned.has(project) && fs.existsSync(record.filePath) ) { owned.add(project) }
+		}
+	}
+	return owned
+}
+
+ipcMain.handle('discover:list', async (_, refresh = false) => {
+	discoveryStore ??= new Store({ name : 'itch_discovery', clearInvalidConfig : true })
+	let feed = discoveryStore.get('feed', { entries : [], refreshedAt : null })
+	let error = null
+	if ( refresh === true || feed.refreshedAt === null ) {
+		try {
+			feed = await refreshItchDiscovery(discoveryStore)
+		} catch (err) {
+			error = err.message
+		}
+	}
+	const owned = await discoveryVaultOwnership(feed.entries)
+	return { ...feed, error, entries : feed.entries.map((entry) => ({ ...entry, owned : owned.has(entry.url) })) }
+})
+async function importDiscoveryZIP(filePath, project) {
+	if ( path.extname(filePath).toLowerCase() !== '.zip' ) { throw new Error('Choose a Farming Simulator 25 mod ZIP.') }
+	const metadata = inspectDirectVaultImport(filePath)
+	if ( metadata.gameVersion !== 25 ) { throw new Error('This ZIP is not a Farming Simulator 25 mod.') }
+
+	const name = normalizeVaultModName(metadata.modName)
+	if ( !/^[a-z][a-z\d_]{0,199}$/iu.test(name) ) {
+		throw new Error('Choose the ZIP with its original mod filename. Remove any browser-added suffix such as (1).')
+	}
+	const savedSource = serveIPC.storeSites.get(name, '').trim()
+	const index = await getVaultVersionIndex()
+	const conflictingSource = (index.get(`${name.toLowerCase()}.zip`) ?? [])
+		.some((record) => record.sourceURL && itchProjectURL(record.sourceURL) !== project)
+	if ( (savedSource && itchProjectURL(savedSource) !== project) || conflictingSource ) {
+		throw new Error('This mod filename is already linked to another source. Check the ZIP and the existing Source URL in Mod Vault.')
+	}
+
+	const stored = await registerDirectVaultImport(filePath, { ...metadata, source : 'itch.io', sourceURL : project })
+	return { fileName : stored.fileName, version : metadata.version }
+}
+
+ipcMain.handle('discover:importZIP', async (event, url) => {
+	const project = itchProjectURL(url)
+	const entry = discoveryStore?.get('feed', {}).entries?.find((listing) => listing.url === project)
+	if ( !entry ) { return { error : 'This project is no longer in the discovery list. Refresh and try again.' } }
+
+	try {
+		const choice = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+			title : `Choose the downloaded ZIP for ${entry.title}`,
+			defaultPath : app.getPath('downloads'),
+			filters : [{ name : 'Mod ZIP', extensions : ['zip'] }],
+			properties : ['openFile'],
+		})
+		if ( choice.canceled || choice.filePaths.length === 0 ) { return null }
+		const stored = await withVaultMutation(() => importDiscoveryZIP(choice.filePaths[0], project), true)
+		serveIPC.windowLib.sendToValidWindow('vault', 'vault:refresh')
+		return stored
+	} catch (err) {
+		serveIPC.log.warning('mod-vault', 'Discover Mods import failed', err.message)
+		return { error : err.message }
+	}
+})
+
+ipcMain.on('discover:openProject', (_, url) => {
+	const project = itchProjectURL(url)
+	if ( project !== null ) { shell.openExternal(project) }
+})
 
 function newerVaultVersions(mod, filePath, index) {
 	const gameVersion = mod.gameVersion ?? mod.fileDetail?.gameVersion

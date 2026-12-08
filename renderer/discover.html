@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;">
+	<link rel="stylesheet" href="inc/bootstrap.min.css">
+	<link rel="stylesheet" href="inc/fsico.css">
+	<link rel="stylesheet" href="inc/src/overrides.css">
+	<script src="inc/bootstrap.bundle.min.js"></script>
+	<script src="renderJS/util/util_lib.js"></script>
+	<script src="renderJS/discover_ui.js"></script>
+	<title>Discover Mods</title>
+	<style>
+		.discover-window { display: flex; flex-direction: column; gap: .75rem; min-height: 100vh; padding: 1rem; }
+		.discover-header { -webkit-app-region: drag; }
+		.discover-shell { display: grid; grid-template-columns: 7rem minmax(0, 1fr); align-items: start; gap: .75rem; }
+		.discover-action-rail { display: grid; gap: .5rem; border: 1px solid var(--bs-border-color); border-radius: .5rem; padding: .5rem; }
+		.discover-action-rail > button { min-height: 2.5rem; }
+		.discover-results { min-width: 0; border: 1px solid var(--bs-border-color); border-radius: .5rem; overflow: hidden; }
+		.discover-listing { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .75rem; }
+		.discover-title { overflow-wrap: anywhere; }
+		@media (max-width: 620px) {
+			.discover-shell { grid-template-columns: minmax(0, 1fr); }
+			.discover-action-rail { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+			.discover-listing { grid-template-columns: minmax(0, 1fr); }
+		}
+	</style>
+</head>
+<body data-bs-theme="dark">
+	<main class="discover-window">
+		<header class="discover-header border-bottom pb-3">
+			<div class="row align-items-center g-2">
+				<div class="col-md-5">
+					<div class="app-window-brand">
+						<span class="app-window-logo" aria-hidden="true"></span>
+						<h1 class="app-window-name">FSG Mod Assistant</h1>
+					</div>
+				</div>
+				<div class="col-md-7">
+					<h2 class="h1 app-window-title text-center rounded-3 py-2 mb-0 bg-info text-dark">Discover Mods</h2>
+				</div>
+			</div>
+		</header>
+		<div class="discover-shell">
+			<aside class="discover-action-rail" aria-label="Discovery actions">
+				<button type="button" class="btn btn-outline-info" id="discoverRefresh">Refresh</button>
+				<button type="button" class="btn btn-outline-light" data-ma-dispatch-window="mod_management">Back</button>
+			</aside>
+			<section class="discover-results" aria-label="Recent Farming Simulator 25 mods from itch.io">
+				<div class="p-3 border-bottom">
+					<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+						<h3 class="h5 mb-0">FS25 on itch.io</h3>
+						<span class="small text-body-secondary" id="discoverUpdated"></span>
+					</div>
+					<div class="d-flex flex-wrap align-items-end gap-3">
+						<div class="flex-grow-1">
+							<label class="form-label small" for="discoverSearch">Search listings</label>
+							<input type="search" class="form-control" id="discoverSearch" placeholder="Mod name or creator" autocomplete="off">
+						</div>
+						<div>
+							<label class="form-label small" for="discoverSort">Sort by</label>
+							<select class="form-select" id="discoverSort">
+								<option value="newest">Newest</option>
+								<option value="name">Name A–Z</option>
+							</select>
+						</div>
+						<div class="form-check mb-2">
+							<input type="checkbox" class="form-check-input" id="discoverHideOwned">
+							<label class="form-check-label" for="discoverHideOwned">Hide owned</label>
+						</div>
+					</div>
+					<div class="small text-body-secondary mt-2" role="status" id="discoverStatus">Loading listings…</div>
+					<div class="alert alert-warning mt-2 mb-0 d-none" id="discoverError" role="alert"></div>
+					<div class="alert mt-2 mb-0 d-none" id="discoverImportStatus" role="status"></div>
+				</div>
+				<ul class="list-group list-group-flush" id="discoverListings"></ul>
+			</section>
+		</div>
+	</main>
+	<template id="discoverListing">
+		<li class="list-group-item bg-body discover-listing px-3 py-2">
+			<div>
+				<div class="d-flex align-items-baseline flex-wrap gap-2">
+					<h4 class="h6 mb-0 discover-title"></h4>
+					<span class="badge text-bg-success d-none discover-owned">Already in Vault</span>
+				</div>
+				<div class="small text-body-secondary discover-byline"></div>
+			</div>
+			<div class="d-flex flex-wrap gap-2">
+				<button type="button" class="btn btn-sm btn-outline-info discover-open">Open on itch.io</button>
+				<button type="button" class="btn btn-sm btn-outline-success discover-import">Import to Vault</button>
+			</div>
+		</li>
+	</template>
+</body>
+</html>

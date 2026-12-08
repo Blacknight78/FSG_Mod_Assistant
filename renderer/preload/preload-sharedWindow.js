@@ -153,7 +153,7 @@ const pageAPI = {
 		functions : {
 			dispatch        : (win) => {
 				const knownWindows = new Set([
-					'about', 'basegame', 'changelog', 'compare', 'debug',
+					'about', 'basegame', 'changelog', 'compare', 'debug', 'discover',
 					'backups', 'find', 'game', 'gamelog', 'help', 'history', 'input', 'keybind_review', 'modhub_downloader',
 					'manifest', 'notes', 'recent_changes',
 					'resolve', 'savemanage', 'savetrack',
@@ -349,6 +349,14 @@ const pageAPI = {
 			vaultAvailability : (updates) => ipcRenderer.invoke('update:vaultAvailability', updates),
 		},
 		validAsync : new Set(['mods:list', 'update:applyProgress']),
+	},
+	'discover' : {
+		functions : {
+			importZIP : (url) => ipcRenderer.invoke('discover:importZIP', url),
+			list : (refresh = false) => ipcRenderer.invoke('discover:list', refresh),
+			openProject : (url) => ipcRenderer.send('discover:openProject', url),
+		},
+		validAsync : new Set(['settings:sourceChanged']),
 	},
 	'vault_update' : {
 		functions : {
@@ -548,6 +556,7 @@ contextBridge.exposeInMainWorld(
 			const knownWindows = new Set([
 				'backups',
 				'basegame',
+				'discover',
 				'gamelog',
 				'input',
 				'manifest',
