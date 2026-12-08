@@ -352,11 +352,14 @@ const pageAPI = {
 	},
 	'discover' : {
 		functions : {
+			cancelDownload : () => ipcRenderer.send('discover:cancelDownload'),
+			downloadZIP : (url, uploadIds = null) => ipcRenderer.invoke('discover:downloadZIP', url, uploadIds),
+			fileInfo : (url) => ipcRenderer.invoke('discover:fileInfo', url),
 			importZIP : (url) => ipcRenderer.invoke('discover:importZIP', url),
 			list : (refresh = false) => ipcRenderer.invoke('discover:list', refresh),
 			openProject : (url) => ipcRenderer.send('discover:openProject', url),
 		},
-		validAsync : new Set(['settings:sourceChanged']),
+		validAsync : new Set(['settings:sourceChanged', 'discover:downloadProgress']),
 	},
 	'vault_update' : {
 		functions : {

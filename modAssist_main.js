@@ -28,7 +28,7 @@ const { Transform } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 const StreamZip = require('node-stream-zip')
 const { XMLParser } = require('fast-xml-parser')
-const { checkItchUpdate, itchProjectURL } = require('./lib/itchUpdateCheck.js')
+const { checkItchUpdate, itchProjectURL, prepareDiscoveryItchZIPs, readDiscoveryFileInfo, streamDiscoveryItchZIP } = require('./lib/itchUpdateCheck.js')
 const { fetchItchDiscoveryFeed, mergeItchDiscoveryListings } = require('./lib/itchModDiscovery.js')
 const remoteCheckDiagnostics = new AsyncLocalStorage()
 const modUpdateDiagnostics = new AsyncLocalStorage()
@@ -5763,6 +5763,7 @@ function getVaultVersionIndex() {
 
 let discoveryStore = null
 let discoveryRefresh = null
+const discoveryDownloads = new Map()
 
 function refreshItchDiscovery(store) {
 	discoveryRefresh ??= fetchItchDiscoveryFeed(fetchWithTimeout).then((incoming) => {
@@ -5776,7 +5777,7 @@ function refreshItchDiscovery(store) {
 
 async function discoveryVaultOwnership(entries) {
 	const listed = new Set(entries.map((entry) => entry.url))
-	const owned = new Set()
+	const owned = new Map()
 	if ( listed.size === 0 ) { return owned }
 	const index = await getVaultVersionIndex()
 	const savedSites = serveIPC.storeSites.store
@@ -5785,10 +5786,25 @@ async function discoveryVaultOwnership(entries) {
 			const modNames = normalizedVaultModNames([...safeModArray(record.modNames), record.fileName])
 			const saved = modNames.map((name) => savedSites[name]).find((url) => typeof url === 'string' && url.trim() !== '')
 			const project = itchProjectURL(saved ?? record.sourceURL)
-			if ( listed.has(project) && !owned.has(project) && fs.existsSync(record.filePath) ) { owned.add(project) }
+			if ( !listed.has(project) || !fs.existsSync(record.filePath) ) { continue }
+			if ( !owned.has(project) ) { owned.set(project, new Set()) }
+			owned.get(project).add(record.fileName.toLowerCase())
 		}
 	}
 	return owned
+}
+
+function savedDiscoveryZIPs(entry, uploads, owned) {
+	const names = owned.get(entry.url)
+	return uploads.map((upload) => ({ ...upload, owned : names?.has(upload.fileName?.toLowerCase()) === true }))
+}
+
+function rememberDiscoveryZIPs(entry, uploads) {
+	const projects = discoveryStore.get('projectFiles', {})
+	const listed = discoveryStore.get('feed', {}).entries ?? []
+	const next = Object.fromEntries(listed.filter(({ url }) => Object.hasOwn(projects, url)).map(({ url }) => [url, projects[url]]))
+	next[entry.url] = uploads
+	discoveryStore.set('projectFiles', next)
 }
 
 ipcMain.handle('discover:list', async (_, refresh = false) => {
@@ -5803,7 +5819,19 @@ ipcMain.handle('discover:list', async (_, refresh = false) => {
 		}
 	}
 	const owned = await discoveryVaultOwnership(feed.entries)
-	return { ...feed, error, entries : feed.entries.map((entry) => ({ ...entry, owned : owned.has(entry.url) })) }
+	const projects = discoveryStore.get('projectFiles', {})
+	const entries = feed.entries.map((entry) => {
+		const files = savedDiscoveryZIPs(entry, projects[entry.url] ?? [], owned)
+		const filesInVault = files.filter((file) => file.owned).length
+		return {
+			...entry,
+			fileCount : files.length,
+			filesInVault : files.length === 0 ? (owned.get(entry.url)?.size ?? 0) : filesInVault,
+			owned : files.length !== 0 && filesInVault === files.length,
+			zipSizes : files.map(({ size }) => size ?? null),
+		}
+	})
+	return { ...feed, entries, error }
 })
 async function importDiscoveryZIP(filePath, project) {
 	if ( path.extname(filePath).toLowerCase() !== '.zip' ) { throw new Error('Choose a Farming Simulator 25 mod ZIP.') }
@@ -5826,9 +5854,24 @@ async function importDiscoveryZIP(filePath, project) {
 	return { fileName : stored.fileName, version : metadata.version }
 }
 
-ipcMain.handle('discover:importZIP', async (event, url) => {
+function discoveryEntry(url) {
 	const project = itchProjectURL(url)
-	const entry = discoveryStore?.get('feed', {}).entries?.find((listing) => listing.url === project)
+	return discoveryStore?.get('feed', {}).entries?.find((listing) => listing.url === project)
+}
+
+ipcMain.handle('discover:fileInfo', async (_, url) => {
+	const entry = discoveryEntry(url)
+	return entry ? readDiscoveryFileInfo(entry.url, fetchWithTimeout) : null
+})
+
+async function storeDiscoveryZIP(filePath, project) {
+	const stored = await withVaultMutation(() => importDiscoveryZIP(filePath, project), true)
+	serveIPC.windowLib.sendToValidWindow('vault', 'vault:refresh')
+	return stored
+}
+
+ipcMain.handle('discover:importZIP', async (event, url) => {
+	const entry = discoveryEntry(url)
 	if ( !entry ) { return { error : 'This project is no longer in the discovery list. Refresh and try again.' } }
 
 	try {
@@ -5839,13 +5882,98 @@ ipcMain.handle('discover:importZIP', async (event, url) => {
 			properties : ['openFile'],
 		})
 		if ( choice.canceled || choice.filePaths.length === 0 ) { return null }
-		const stored = await withVaultMutation(() => importDiscoveryZIP(choice.filePaths[0], project), true)
-		serveIPC.windowLib.sendToValidWindow('vault', 'vault:refresh')
-		return stored
+		return await storeDiscoveryZIP(choice.filePaths[0], entry.url)
 	} catch (err) {
 		serveIPC.log.warning('mod-vault', 'Discover Mods import failed', err.message)
 		return { error : err.message }
 	}
+})
+
+async function runDiscoveryDownloads(entry, projectFiles, uploads, signal, report) {
+	const saved = []
+	const failed = []
+	for ( const [index, upload] of uploads.entries() ) {
+		if ( signal.aborted ) { break }
+		let folder
+		const fileInfo = { current : index + 1, name : upload.name, totalFiles : uploads.length }
+		try {
+			// Each file has a fresh URL request and its own temporary directory.
+			// eslint-disable-next-line no-await-in-loop
+			folder = await fsPromise.mkdtemp(path.join(app.getPath('temp'), 'fsgma-discover-'))
+			report({ ...fileInfo, stage : 'prepare' })
+			// eslint-disable-next-line no-await-in-loop
+			const url = await projectFiles.getDownloadURL(upload)
+			// eslint-disable-next-line no-await-in-loop
+			const filePath = await streamDiscoveryItchZIP(url, upload, folder, {
+				onProgress : (downloaded, totalBytes) => report({ ...fileInfo, downloaded, stage : 'download', totalBytes }),
+				signal,
+			})
+			signal.throwIfAborted()
+			report({ ...fileInfo, stage : 'verify' })
+			// eslint-disable-next-line no-await-in-loop
+			const stored = await storeDiscoveryZIP(filePath, entry.url)
+			saved.push(stored)
+			upload.fileName = stored.fileName
+			try {
+				rememberDiscoveryZIPs(entry, projectFiles.uploads)
+			} catch (err) {
+				serveIPC.log.warning('mod-vault', 'Could not save discovery file names', err.message)
+			}
+		} catch (err) {
+			if ( !signal.aborted ) { failed.push({ error : err.message, name : upload.name }) }
+		} finally {
+			// eslint-disable-next-line no-await-in-loop
+			if ( folder ) { await fsPromise.rm(folder, { force : true, recursive : true }).catch(() => {}) }
+		}
+	}
+	return { canceled : signal.aborted, failed, saved }
+}
+
+ipcMain.handle('discover:downloadZIP', async (event, url, uploadIds = null) => {
+	const entry = discoveryEntry(url)
+	if ( !entry ) { return { error : 'This project is no longer in the discovery list. Refresh and try again.' } }
+	const sender = event.sender
+	const senderId = sender.id
+	if ( discoveryDownloads.has(senderId) ) { return { error : 'A discovery download is already running.' } }
+
+	const controller = new AbortController()
+	discoveryDownloads.set(senderId, controller)
+	const abort = () => controller.abort()
+	const report = (progress) => {
+		if ( !sender.isDestroyed() ) { sender.send('discover:downloadProgress', progress) }
+	}
+	sender.once('destroyed', abort)
+	try {
+		const projectFiles = await prepareDiscoveryItchZIPs(entry.url, fetchWithTimeout, controller.signal)
+		const previous = discoveryStore.get('projectFiles', {})[entry.url] ?? []
+		for ( const upload of projectFiles.uploads ) {
+			const known = previous.find(({ id, name }) => id === upload.id && name === upload.name)
+			upload.fileName = known?.fileName ?? upload.fileName
+		}
+		rememberDiscoveryZIPs(entry, projectFiles.uploads)
+		if ( uploadIds === null && projectFiles.uploads.length > 1 ) {
+			const owned = await discoveryVaultOwnership([entry])
+			controller.signal.throwIfAborted()
+			return { choices : savedDiscoveryZIPs(entry, projectFiles.uploads, owned) }
+		}
+
+		const requested = new Set(Array.isArray(uploadIds) ? uploadIds : [])
+		const uploads = uploadIds === null ? projectFiles.uploads : projectFiles.uploads.filter(({ id }) => requested.has(id))
+		if ( uploadIds !== null && (uploads.length === 0 || uploads.length !== requested.size) ) {
+			return { error : 'A selected ZIP is no longer listed. Open the picker again.' }
+		}
+		return await runDiscoveryDownloads(entry, projectFiles, uploads, controller.signal, report)
+	} catch (err) {
+		if ( controller.signal.aborted ) { return { canceled : true, failed : [], saved : [] } }
+		serveIPC.log.warning('mod-vault', 'Discover Mods download failed', err.message)
+		return { error : err.message }
+	} finally {
+		sender.removeListener('destroyed', abort)
+		discoveryDownloads.delete(senderId)
+	}
+})
+ipcMain.on('discover:cancelDownload', (event) => {
+	discoveryDownloads.get(event.sender.id)?.abort()
 })
 
 ipcMain.on('discover:openProject', (_, url) => {

@@ -12,16 +12,16 @@
 	<script src="renderJS/discover_ui.js"></script>
 	<title>Discover Mods</title>
 	<style>
-		.discover-window { display: flex; flex-direction: column; gap: .75rem; min-height: 100vh; padding: 1rem; }
-		.discover-header { -webkit-app-region: drag; }
-		.discover-shell { display: grid; grid-template-columns: 7rem minmax(0, 1fr); align-items: start; gap: .75rem; }
-		.discover-action-rail { display: grid; gap: .5rem; border: 1px solid var(--bs-border-color); border-radius: .5rem; padding: .5rem; }
+		.discover-window { display: flex; flex-direction: column; gap: .75rem; height: 100vh; padding: 1rem; }
+		.discover-header { -webkit-app-region: drag; flex-shrink: 0; }
+		.discover-shell { display: grid; flex: 1; min-height: 0; grid-template-columns: 7rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); align-items: start; gap: .75rem; }
+		.discover-action-rail { display: grid; gap: .5rem; max-height: 100%; overflow: auto; border: 1px solid var(--bs-border-color); border-radius: .5rem; padding: .5rem; }
 		.discover-action-rail > button { min-height: 2.5rem; }
-		.discover-results { min-width: 0; border: 1px solid var(--bs-border-color); border-radius: .5rem; overflow: hidden; }
+		.discover-results { align-self: stretch; min-width: 0; min-height: 0; border: 1px solid var(--bs-border-color); border-radius: .5rem; overflow: auto; }
 		.discover-listing { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .75rem; }
 		.discover-title { overflow-wrap: anywhere; }
 		@media (max-width: 620px) {
-			.discover-shell { grid-template-columns: minmax(0, 1fr); }
+			.discover-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
 			.discover-action-rail { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 			.discover-listing { grid-template-columns: minmax(0, 1fr); }
 		}
@@ -44,8 +44,8 @@
 		</header>
 		<div class="discover-shell">
 			<aside class="discover-action-rail" aria-label="Discovery actions">
-				<button type="button" class="btn btn-outline-info" id="discoverRefresh">Refresh</button>
-				<button type="button" class="btn btn-outline-light" data-ma-dispatch-window="mod_management">Back</button>
+				<button type="button" class="btn btn-outline-info" id="discoverRefresh" data-tooltip="Fetch the latest FS25 listings from itch.io.">Refresh</button>
+				<button type="button" class="btn btn-outline-light" data-ma-dispatch-window="mod_management" data-tooltip="Return to the main Mod Assistant window.">Back</button>
 			</aside>
 			<section class="discover-results" aria-label="Recent Farming Simulator 25 mods from itch.io">
 				<div class="p-3 border-bottom">
@@ -56,16 +56,16 @@
 					<div class="d-flex flex-wrap align-items-end gap-3">
 						<div class="flex-grow-1">
 							<label class="form-label small" for="discoverSearch">Search listings</label>
-							<input type="search" class="form-control" id="discoverSearch" placeholder="Mod name or creator" autocomplete="off">
+							<input type="search" class="form-control" id="discoverSearch" placeholder="Mod name or creator" autocomplete="off" data-tooltip="Filter the loaded listings by mod name or creator.">
 						</div>
 						<div>
 							<label class="form-label small" for="discoverSort">Sort by</label>
-							<select class="form-select" id="discoverSort">
+							<select class="form-select" id="discoverSort" data-tooltip="Order listings by publish date or mod name.">
 								<option value="newest">Newest</option>
 								<option value="name">Name A–Z</option>
 							</select>
 						</div>
-						<div class="form-check mb-2">
+						<div class="form-check mb-2" data-tooltip="Hide projects only when all their known ZIPs are in your Vault.">
 							<input type="checkbox" class="form-check-input" id="discoverHideOwned">
 							<label class="form-check-label" for="discoverHideOwned">Hide owned</label>
 						</div>
@@ -73,11 +73,30 @@
 					<div class="small text-body-secondary mt-2" role="status" id="discoverStatus">Loading listings…</div>
 					<div class="alert alert-warning mt-2 mb-0 d-none" id="discoverError" role="alert"></div>
 					<div class="alert mt-2 mb-0 d-none" id="discoverImportStatus" role="status"></div>
+					<div class="d-none mt-2 align-items-center gap-2" id="discoverTransfer">
+						<progress class="flex-grow-1" id="discoverProgress" max="100" aria-label="Current ZIP download progress"></progress>
+						<button class="btn btn-sm btn-outline-warning" id="discoverCancelDownload" type="button" data-tooltip="Stop the download. ZIPs already saved stay in the Vault.">Cancel download</button>
+					</div>
+					<ul class="d-none list-group mt-2" id="discoverDownloadResults"></ul>
 				</div>
 				<ul class="list-group list-group-flush" id="discoverListings"></ul>
 			</section>
 		</div>
 	</main>
+	<dialog id="discoverZIPPicker" class="rounded border bg-body text-body p-3" aria-labelledby="discoverZIPTitle">
+		<form method="dialog">
+			<h3 class="h5" id="discoverZIPTitle">Choose ZIPs</h3>
+			<p class="text-break mb-2" id="discoverZIPProject"></p>
+			<fieldset class="mb-3">
+				<legend class="form-label small">Available files</legend>
+				<div class="d-grid gap-2 overflow-auto" id="discoverZIPChoices" style="max-height: 45vh;"></div>
+			</fieldset>
+			<div class="d-flex justify-content-end gap-2">
+				<button class="btn btn-outline-secondary" type="submit" value="cancel" data-tooltip="Close the picker without starting a download.">Cancel</button>
+				<button class="btn btn-success" id="discoverConfirmDownload" type="submit" value="download" disabled data-tooltip="Download and verify the selected ZIPs, then save them to your Vault.">Download to Vault</button>
+			</div>
+		</form>
+	</dialog>
 	<template id="discoverListing">
 		<li class="list-group-item bg-body discover-listing px-3 py-2">
 			<div>
@@ -86,10 +105,18 @@
 					<span class="badge text-bg-success d-none discover-owned">Already in Vault</span>
 				</div>
 				<div class="small text-body-secondary discover-byline"></div>
+				<div class="small text-body-secondary discover-zip-info"></div>
+				<div class="small text-body-secondary text-break discover-external-files"></div>
 			</div>
 			<div class="d-flex flex-wrap gap-2">
-				<button type="button" class="btn btn-sm btn-outline-info discover-open">Open on itch.io</button>
-				<button type="button" class="btn btn-sm btn-outline-success discover-import">Import to Vault</button>
+				<button type="button" class="btn btn-sm btn-outline-info discover-open" data-tooltip="Open the creator's itch.io page in your browser.">Open on itch.io</button>
+				<button type="button" class="btn btn-sm btn-success discover-download" data-tooltip="Download a public mod ZIP directly into your Vault. If several ZIPs are available, choose which to save.">Download to Vault</button>
+				<div class="dropdown">
+					<button type="button" class="btn btn-sm btn-outline-secondary dropdown-toggle discover-more" data-bs-toggle="dropdown" aria-expanded="false" data-tooltip="Find the option to import a ZIP from your computer.">More</button>
+					<ul class="dropdown-menu dropdown-menu-end">
+						<li><button type="button" class="dropdown-item discover-import" data-tooltip="Add a ZIP you already downloaded and save the itch.io source link with it.">Import local ZIP</button></li>
+					</ul>
+				</div>
 			</div>
 		</li>
 	</template>
